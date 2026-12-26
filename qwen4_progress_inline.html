@@ -34,10 +34,11 @@
     margin-bottom: 3px;
   }
   .kpi-val {
-    font-size: 17px;
+    font-size: 14.5px;
     font-weight: 700;
     font-family: var(--font-mono, ui-monospace, monospace);
     color: var(--foreground, #f9fafb);
+    white-space: nowrap;
   }
   .kpi-sub {
     font-size: 10.5px;
@@ -136,12 +137,12 @@
     </div>
     <div class="kpi">
       <div class="kpi-lbl">8K / 32K / 128K Prefill</div>
-      <div class="kpi-val">3.53 / 3.76 / 3.41k</div>
-      <div class="kpi-sub">3/3 Needles PASS (3.76× goal)</div>
+      <div class="kpi-val">3.5 / 3.8 / 3.4k</div>
+      <div class="kpi-sub">3/3 Needles PASS (3.76×)</div>
     </div>
     <div class="kpi">
-      <div class="kpi-lbl">1M Q8_0 KV · Vision · Swap</div>
-      <div class="kpi-val">1,048,576 · 0.0M</div>
+      <div class="kpi-lbl">1M Q8_0 KV · Swap</div>
+      <div class="kpi-val">1,048,576 · 0M</div>
       <div class="kpi-sub">30.72/31.75 GiB · 218ms ViT</div>
     </div>
   </div>
@@ -185,7 +186,7 @@
   </div>
 
   <div class="panel">
-    <div class="ptitle">Verified Speed-Climb Ledger (Single Arc Pro B70 32 GB USB4 + Mac mini M4 16 GB) <span class="psub">Unified Zero-Env-Var Default: ALL 7/7 Crushed</span></div>
+    <div class="ptitle">Verified Speed-Climb Ledger (Single B70 32 GB + Mac mini M4) <span class="psub">Zero-Env-Var Default: ALL 7/7 Crushed</span></div>
     <div class="tbl-wrap">
       <table>
         <thead>
@@ -278,7 +279,7 @@ lineChart('chart-dec', ['S1', '4B', '7B', '8A', '11A', '12A', '19', '20'], [
 
 (function drawWf() {
   const svg = document.getElementById('chart-wf');
-  const W = 350, H = 215, pl = 52, pr = 40, pt = 14, pb = 28;
+  const W = 350, H = 215, pl = 52, pr = 40, pt = 20, pb = 26;
   const cw = W - pl - pr, xMax = 6600;
   const xAt = v => pl + (v / xMax) * cw;
   const rows = [
@@ -297,8 +298,8 @@ lineChart('chart-dec', ['S1', '4B', '7B', '8A', '11A', '12A', '19', '20'], [
     s += `<text x="${x}" y="${H-10}" fill="${cMu}" font-size="8.2" text-anchor="middle" font-family="monospace">${(xt/1000).toFixed(1)}s</text>`;
   }
   const gx = xAt(3413);
-  s += `<line x1="${gx}" y1="${pt-2}" x2="${gx}" y2="${H-pb}" stroke="${c2}" stroke-width="1.2" stroke-dasharray="4,3"/>`;
-  s += `<text x="${gx+3}" y="${pt+7}" fill="${c2}" font-size="7.5" font-family="monospace">600 tok/s</text>`;
+  s += `<line x1="${gx}" y1="${pt-3}" x2="${gx}" y2="${H-pb}" stroke="${c2}" stroke-width="1.2" stroke-dasharray="4,3"/>`;
+  s += `<text x="${gx}" y="${pt-7}" fill="${c2}" font-size="7.8" font-weight="600" text-anchor="middle" font-family="monospace">600 tok/s (3.41s)</text>`;
   const rh = 20, gap = 8;
   rows.forEach((r, idx) => {
     const y = pt + idx * (rh + gap);
@@ -312,7 +313,8 @@ lineChart('chart-dec', ['S1', '4B', '7B', '8A', '11A', '12A', '19', '20'], [
       }
       acc += v;
     });
-    s += `<text x="${xAt(acc)+4}" y="${y+13}" fill="${r.win ? c2 : cFg}" font-size="8.3" font-weight="700" font-family="monospace">${(acc/1000).toFixed(2)}s</text>`;
+    const tx = r.win ? Math.max(xAt(acc) + 4, gx + 5) : (xAt(acc) + 4);
+    s += `<text x="${tx}" y="${y+13}" fill="${r.win ? c2 : cFg}" font-size="8.3" font-weight="700" font-family="monospace">${(acc/1000).toFixed(2)}s</text>`;
   });
   svg.innerHTML = s;
 })();

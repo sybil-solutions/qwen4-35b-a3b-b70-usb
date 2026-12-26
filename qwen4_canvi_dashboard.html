@@ -197,7 +197,7 @@ lineChart('chart-dec', ['S1','4B','7B','8A','11A','12A','19','20'], [
 
 (function drawWf() {
   const svg = document.getElementById('chart-wf');
-  const W = 480, H = 250, pl = 74, pr = 46, pt = 16, pb = 30;
+  const W = 480, H = 250, pl = 74, pr = 46, pt = 22, pb = 28;
   const cw = W - pl - pr, xMax = 6600;
   const xAt = v => pl + (v / xMax) * cw;
   const rows = [
@@ -216,8 +216,8 @@ lineChart('chart-dec', ['S1','4B','7B','8A','11A','12A','19','20'], [
     s += `<text x="${x}" y="${H-10}" fill="${cMu}" font-size="10" text-anchor="middle" font-family="monospace">${(xt/1000).toFixed(1)}s</text>`;
   }
   const gx = xAt(3413);
-  s += `<line x1="${gx}" y1="${pt-2}" x2="${gx}" y2="${H-pb}" stroke="${c2}" stroke-width="1.4" stroke-dasharray="5,4"/>`;
-  s += `<text x="${gx+5}" y="${pt+9}" fill="${c2}" font-size="9.5" font-weight="600" font-family="monospace">600 tok/s (3.41s)</text>`;
+  s += `<line x1="${gx}" y1="${pt-4}" x2="${gx}" y2="${H-pb}" stroke="${c2}" stroke-width="1.4" stroke-dasharray="5,4"/>`;
+  s += `<text x="${gx}" y="${pt-8}" fill="${c2}" font-size="9.5" font-weight="600" text-anchor="middle" font-family="monospace">600 tok/s (3.41s)</text>`;
   const rh = 24, gap = 9;
   rows.forEach((r, idx) => {
     const y = pt + idx * (rh + gap);
