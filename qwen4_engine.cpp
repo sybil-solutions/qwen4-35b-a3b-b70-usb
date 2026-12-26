@@ -886,6 +886,7 @@ struct Qwen4Engine {
   int use_qsa_dpas_dec = 1; // Climb 2A: use GQA-8 XMX DPAS QSA attention for decode/verify too!
   int use_qsa_split    = 1; // Climb 2B: Split-KV hardware dp4a QSA attention (saturates all 32 DSSs at 8K..1M & MTP!)
   int use_vnni_pf      = 1; // Climb 4A: Dequant K=8 -> VNNI once + 32x32 FP16 XMX GEMM for M>=128 prefill!
+  int use_esimd_gdn_dec = 1; // Climb 6A: 1024-thread register-resident ESIMD GDN DeltaNet for M=1..8 decode/verify!
 
   // Helpers to read & upload tensors from manifest
   void read_tensor_bytes(const TensorLoc &tl, std::vector<uint8_t> &out) {
@@ -1031,6 +1032,7 @@ struct Qwen4Engine {
     if (const char *s = getenv("QW4_QSA_DPAS_DEC")) use_qsa_dpas_dec = atoi(s);
     if (const char *s = getenv("QW4_QSA_SPLIT"))   use_qsa_split = atoi(s);
     if (const char *s = getenv("QW4_VNNI_PF"))     use_vnni_pf = atoi(s);
+    if (const char *s = getenv("QW4_ESIMD_GDN_DEC")) use_esimd_gdn_dec = atoi(s);
 
     // 1. Open B70 over Chestnut USB4
     b70 = b70_open(libusb_path, 1);
@@ -1880,8 +1882,15 @@ struct Qwen4Engine {
       } else {
         uint64_t ac[5] = {d_gdn_qkv_raw, cs_va, G.conv1d, d_gdn_qkv_c, (uint64_t)M};
         b70_batch_dispatch(b70, k_gdn_conv, GDN_QKV / 32, 1, 1, 32, 1, 1, ac, 5, 1);
-        uint64_t ad[8] = {d_gdn_qkv_c, d_gdn_b, d_gdn_a, G.dt_bias, G.A_log, S_va, d_gdn_out, (uint64_t)M};
-        b70_batch_dispatch(b70, k_gdn_delta, GDN_VH, 4, 1, 32, 1, 1, ad, 8, 1);
+        if (use_esimd_gdn_dec && (M >= 2 || use_esimd_gdn_dec >= 2)) {
+          uint64_t ap[5] = {d_gdn_qkv_c, d_gdn_b, d_gdn_a, G.dt_bias, G.A_log};
+          b70_batch_dispatch(b70, k_gdn_prenorm, 33, (uint32_t)M, 1, 32, 1, 1, ap, 5, 1);
+          uint64_t ad[6] = {d_gdn_qkv_c, d_gdn_b, d_gdn_a, S_va, d_gdn_out, (uint64_t)M};
+          b70_batch_dispatch(b70, e_gdn_pf4, GDN_VH * 32u, 1, 1, 1, 1, 1, ad, 6, 1);
+        } else {
+          uint64_t ad[8] = {d_gdn_qkv_c, d_gdn_b, d_gdn_a, G.dt_bias, G.A_log, S_va, d_gdn_out, (uint64_t)M};
+          b70_batch_dispatch(b70, k_gdn_delta, GDN_VH, 4, 1, 32, 1, 1, ad, 8, 1);
+        }
       }
     }
 
