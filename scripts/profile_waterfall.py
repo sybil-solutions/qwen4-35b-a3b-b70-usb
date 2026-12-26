@@ -16,7 +16,7 @@ def main():
     if not h:
         sys.exit(1)
     try:
-        for M, pos in [(1, 0), (4, 0), (8, 0), (8, 32768), (16, 0), (256, 0), (512, 0), (512, 32768)]:
+        for M, pos in [(1, 0), (4, 0), (8, 0), (8, 32768), (16, 0), (32, 0), (48, 0), (512, 0), (512, 32768)]:
             lib.qw4_profile_waterfall(h, M, pos)
     finally:
         lib.qw4_destroy(h)

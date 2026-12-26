@@ -449,15 +449,20 @@ class EngineServer:
             req.done_ev.set()
 
     def _df2_draft_slot(self, slot: int, anchor_tok: int, k_want: int) -> List[int]:
-        out = (ctypes.c_int * 3)()
+        out = (ctypes.c_int * 7)()
         self.lib.qw4_df2_draft_slot(self.handle, slot, anchor_tok, k_want, out)
         return [int(out[i]) for i in range(k_want)]
 
+    def _mblk_B_for_C(self, C: int) -> int:
+        if C <= 4:
+            return min(8, max(2, int(os.environ.get("QW4_B_C4", "8"))))
+        return min(48 // C, max(2, int(os.environ.get("QW4_B_C8", "6"))))
+
     def _run_multi(self, reqs: List[GenRequest]):
-        """Concurrent C=1..4 continuous batching with per-slot Q8_0 KV partitions + Climb 5 Multi-Slot DFlash2!"""
-        stride = self.max_ctx // 4
+        """Concurrent C=1..8 continuous batching with per-slot Q8_0 KV partitions + Climb 8A Multi-Slot DFlash2!"""
+        stride = self.max_ctx // 8
         active: List[ActiveSlot] = []
-        free_slots = [0, 1, 2, 3]
+        free_slots = list(range(8))
         use_df2 = self.has_df2 and (self.mtp_k > 0)
 
         def admit(r: GenRequest):
@@ -476,7 +481,7 @@ class EngineServer:
                     r.done_ev.set()
                     free_slots.append(sl)
                     return
-                drafts = self._df2_draft_slot(sl, tok0, 3) if use_df2 else []
+                drafts = self._df2_draft_slot(sl, tok0, 7) if use_df2 else []
                 active.append(ActiveSlot(
                     sl, kv_b, r, tok0,
                     (r.seed ^ (sl + 1) * 0x9E3779B97F4A7C15) & ((1 << 64) - 1),
@@ -501,10 +506,10 @@ class EngineServer:
             if not active:
                 break
             C = len(active)
-            if use_df2 and all(a.pos + 5 < stride for a in active):
-                B = 4
+            B = self._mblk_B_for_C(C)
+            if use_df2 and all(a.pos + B + 1 < stride for a in active):
                 K_d = B - 1
-                # If concurrency dropped (e.g. C=3->2 so K_d rose 1->3), refresh drafts cleanly!
+                # If concurrency dropped (e.g. C=5->4 so K_d rose 5->7), refresh drafts cleanly!
                 for a in active:
                     if len(a.drafts) < K_d:
                         a.drafts = self._df2_draft_slot(a.slot, a.cur_tok, K_d)
@@ -512,18 +517,18 @@ class EngineServer:
                 t_arr   = (ctypes.c_int * C)(*[a.cur_tok for a in active])
                 dr_flat = []
                 for a in active:
-                    d3 = (a.drafts + [0, 0, 0])[:3]
-                    dr_flat.extend(d3)
-                dr_arr  = (ctypes.c_int * (C * 3))(*dr_flat)
+                    d7 = (a.drafts + [0] * 7)[:7]
+                    dr_flat.extend(d7)
+                dr_arr  = (ctypes.c_int * (C * 7))(*dr_flat)
                 lim_arr = (ctypes.c_int * C)(*[max(1, a.req.max_tokens - len(a.req.out_ids)) for a in active])
                 tm_arr  = (ctypes.c_float * C)(*[float(a.req.temperature) for a in active])
                 tp_arr  = (ctypes.c_float * C)(*[float(a.req.top_p) for a in active])
                 tk_arr  = (ctypes.c_int * C)(*[int(a.req.top_k) for a in active])
                 rn_arr  = (ctypes.c_uint64 * C)(*[a.rng for a in active])
-                ot_arr  = (ctypes.c_int * (C * 4))()
+                ot_arr  = (ctypes.c_int * (C * 8))()
                 on_arr  = (ctypes.c_int * C)()
                 od_arr  = (ctypes.c_int * C)()
-                ndr_arr = (ctypes.c_int * (C * 3))()
+                ndr_arr = (ctypes.c_int * (C * 7))()
 
                 self.lib.qw4_step_multi_df2(
                     self.handle, C, s_arr, t_arr, dr_arr, lim_arr,
@@ -538,7 +543,7 @@ class EngineServer:
                     last_tid = a.cur_tok
                     hit_eos = False
                     for k in range(n_em):
-                        tid = int(ot_arr[i * 4 + k])
+                        tid = int(ot_arr[i * 8 + k])
                         last_tid = tid
                         r.out_ids.append(tid)
                         r.push_tok(tid)
@@ -547,8 +552,8 @@ class EngineServer:
                             break
                     a.cur_tok = last_tid
                     a.pos += n_em
-                    a.drafts = [int(ndr_arr[i * 3 + k]) for k in range(K_d)]
-                    done = bool(od_arr[i]) or hit_eos or r.cancelled or (len(r.out_ids) >= r.max_tokens) or (a.pos + 5 >= stride)
+                    a.drafts = [int(ndr_arr[i * 7 + k]) for k in range(K_d)]
+                    done = bool(od_arr[i]) or hit_eos or r.cancelled or (len(r.out_ids) >= r.max_tokens) or (a.pos + 9 >= stride)
                     if done:
                         r.finish_reason = "stop" if hit_eos else "length"
                         r.t_end = time.perf_counter()
@@ -593,9 +598,9 @@ class EngineServer:
         while True:
             first = self.pending.get()
             batch = [first]
-            # Short 2 ms coalesce window so simultaneous C=2..4 requests immediately batch!
-            t_dead = time.perf_counter() + 0.002
-            while len(batch) < 4:
+            # Short 4 ms coalesce window so simultaneous C=2..8 requests immediately batch!
+            t_dead = time.perf_counter() + 0.004
+            while len(batch) < 8:
                 rem = t_dead - time.perf_counter()
                 if rem <= 0:
                     break

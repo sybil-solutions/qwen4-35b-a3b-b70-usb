@@ -2381,7 +2381,7 @@ __kernel void df2_swa_attn_split(
 
   int si0 = (n_steps * (int)pid) / P_kv;
   int si1 = (n_steps * (int)(pid + 1u)) / P_kv;
-  size_t ml_off = (((size_t)pid * 16ul + (size_t)l) * 16ul + (size_t)qh) * 2ul;
+  size_t ml_off = (((size_t)pid * 64ul + (size_t)l) * 16ul + (size_t)qh) * 2ul;
   if (si0 >= si1) {
     if (lane == 0u) { part_ml[ml_off] = -1e30f; part_ml[ml_off + 1ul] = 0.0f; }
     return;
@@ -2422,11 +2422,11 @@ __kernel void df2_swa_attn_split(
       acc = fma((float4)(w), convert_float4(vload4(lane, vp)), acc);
     }
   }
-  vstore4(acc, lane, part_o + (((size_t)pid * 16ul + (size_t)l) * 16ul + (size_t)qh) * 128ul);
+  vstore4(acc, lane, part_o + (((size_t)pid * 64ul + (size_t)l) * 16ul + (size_t)qh) * 128ul);
   if (lane == 0u) { part_ml[ml_off] = m_max; part_ml[ml_off + 1ul] = l_sum; }
 }
 
-// 10h. DFlash2 SWA Split-KV Combine -> FP16 [8, 2048]: Grid: (16, 8, 1), local: (32, 1, 1)
+// 10h. DFlash2 SWA Split-KV Combine -> FP16 [M, 2048] (M<=64): Grid: (16, M, 1), local: (32, 1, 1)
 __attribute__((intel_reqd_sub_group_size(32)))
 __kernel void df2_swa_attn_combine(
     __global const float *part_o, __global const float *part_ml,
@@ -2437,18 +2437,18 @@ __kernel void df2_swa_attn_combine(
   uint l    = get_group_id(1);
   float m_max = -1e30f;
   for (int p = 0; p < P_kv; ++p) {
-    size_t idx = (((size_t)p * 16ul + (size_t)l) * 16ul + (size_t)qh) * 2ul;
+    size_t idx = (((size_t)p * 64ul + (size_t)l) * 16ul + (size_t)qh) * 2ul;
     if (part_ml[idx + 1ul] > 0.0f) m_max = fmax(m_max, part_ml[idx]);
   }
   float4 acc = (float4)(0.0f);
   float l_tot = 0.0f;
   for (int p = 0; p < P_kv; ++p) {
-    size_t idx = (((size_t)p * 16ul + (size_t)l) * 16ul + (size_t)qh) * 2ul;
+    size_t idx = (((size_t)p * 64ul + (size_t)l) * 16ul + (size_t)qh) * 2ul;
     float lp = part_ml[idx + 1ul];
     if (lp > 0.0f) {
       float w = native_exp2(part_ml[idx] - m_max);
       l_tot += w * lp;
-      acc = fma((float4)(w), vload4(lane, part_o + (((size_t)p * 16ul + (size_t)l) * 16ul + (size_t)qh) * 128ul), acc);
+      acc = fma((float4)(w), vload4(lane, part_o + (((size_t)p * 64ul + (size_t)l) * 16ul + (size_t)qh) * 128ul), acc);
     }
   }
   vstore4(convert_half4(acc * (1.0f / fmax(l_tot, 1e-20f))), lane, o_f16 + ((size_t)l * 16ul + (size_t)qh) * 128ul);
@@ -3013,8 +3013,8 @@ __kernel void qsa_causal_attn_q8_mblk_split(
   }
 }
 
-// 12j. Unpack Multi-Slot DFlash2 SRAM Header -> slot/pos/prev_pos/nacc + block token IDs [C*B]:
-//      SRAM_IN: +0 slot[4], +16 pos[4], +32 prev_pos[4], +48 nacc[4], +64 next_tok[4], +80 mask_tok
+// 12j. Unpack Multi-Slot DFlash2 SRAM Header -> slot/pos/prev_pos/nacc + block token IDs [C*B] (MAX_SLOTS=8, M<=64):
+//      SRAM_IN: +0 slot[8], +32 pos[8], +64 prev_pos[8], +96 nacc[8], +128 next_tok[8], +160 mask_tok
 //      Grid: (1, 1, 1), local: (32, 1, 1)
 __attribute__((intel_reqd_sub_group_size(32)))
 __kernel void df2_prepare_mblk_ids(
@@ -3024,17 +3024,17 @@ __kernel void df2_prepare_mblk_ids(
     __global int *ids_out, int C, int B)
 {
   uint lane = get_local_id(0);
-  if (lane < 4u) {
+  if (lane < 8u) {
     slot_arr[lane]     = sram_in[0u + lane];
-    pos_arr[lane]      = sram_in[4u + lane];
-    prev_pos_arr[lane] = sram_in[8u + lane];
-    nacc_arr[lane]     = sram_in[12u + lane];
+    pos_arr[lane]      = sram_in[8u + lane];
+    prev_pos_arr[lane] = sram_in[16u + lane];
+    nacc_arr[lane]     = sram_in[24u + lane];
   }
   int M = C * B;
-  if ((int)lane < M) {
-    int ci = (int)lane / B;
-    int dt = (int)lane - ci * B;
-    ids_out[lane] = (dt == 0) ? sram_in[16 + ci] : sram_in[20];
+  for (int i = (int)lane; i < M; i += 32) {
+    int ci = i / B;
+    int dt = i - ci * B;
+    ids_out[i] = (dt == 0) ? sram_in[32 + ci] : sram_in[40];
   }
 }
 
@@ -3127,7 +3127,7 @@ __kernel void df2_swa_attn_split_mblk(
 
   int si0 = (n_steps * (int)pid) / P_kv;
   int si1 = (n_steps * (int)(pid + 1u)) / P_kv;
-  size_t ml_off = (((size_t)pid * 16ul + (size_t)m) * 16ul + (size_t)qh) * 2ul;
+  size_t ml_off = (((size_t)pid * 64ul + (size_t)m) * 16ul + (size_t)qh) * 2ul;
   if (si0 >= si1) {
     if (lane == 0u) { part_ml[ml_off] = -1e30f; part_ml[ml_off + 1ul] = 0.0f; }
     return;
@@ -3171,6 +3171,6 @@ __kernel void df2_swa_attn_split_mblk(
       acc = fma((float4)(w), convert_float4(vload4(lane, vp)), acc);
     }
   }
-  vstore4(acc, lane, part_o + (((size_t)pid * 16ul + (size_t)m) * 16ul + (size_t)qh) * 128ul);
+  vstore4(acc, lane, part_o + (((size_t)pid * 64ul + (size_t)m) * 16ul + (size_t)qh) * 128ul);
   if (lane == 0u) { part_ml[ml_off] = m_max; part_ml[ml_off + 1ul] = l_sum; }
 }
