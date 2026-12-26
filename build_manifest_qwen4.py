@@ -129,7 +129,7 @@ CL_KERNELS = [
     "df2_capture_tap", "df2_prepare_block_ids", "df2_f16_reduce",
     "df2_rmsnorm_f16", "df2_grouped_conv_f16", "df2_qk_norm_rope_kv",
     "df2_swa_attn_split", "df2_swa_attn_combine", "df2_swiglu_f16",
-    "gr_up_sum4", "router_topk8_par", "router_pack_groups",
+    "gr_up_sum4", "gr_up_sum4_f32", "router_topk8_par", "router_pack_groups",
     "copy_slots_u4",
     "ple_dilated_conv_add_mblk", "ple_conv_replay_mblk",
     "gdn_conv_silu_mblk", "gdn_delta_norm_mblk",
@@ -143,7 +143,7 @@ ESIMD_KERNELS = [
     "EsimdGemvK4", "EsimdGemvK5", "EsimdGemvK6", "EsimdGemvK8",
     "EsimdDpasK8MB4", "EsimdDpasK8MB8", "EsimdDpasK8MB32", "EsimdDpasK8MB64",
     "EsimdDpasK6MB4", "EsimdDpasK6MB8", "EsimdDpasK6MB32",
-    "EsimdDpasK5MB4", "EsimdDpasK5MB8", "EsimdDpasK5MB16",
+    "EsimdDpasK5MB4", "EsimdDpasK5MB8", "EsimdDpasK5MB16", "EsimdDpasK5MB32",
     "EsimdDpasK4MB4", "EsimdDpasK4MB8", "EsimdDpasK4MB64",
     "EsimdDequantK8Vnni", "EsimdDequantK4Vnni", "EsimdGemmVnniDirect32x32",
     "EsimdMoeK4GuM1", "EsimdMoeK4DownM1",
@@ -158,6 +158,8 @@ ESIMD_KERNELS = [
     "EsimdIdxScoreDpas8x16H4F16", "EsimdQsaAttnGqa8Dpas",
     "EsimdQ8Gemm8x16", "EsimdQ8Gemm32x32", "EsimdGrUpMixQ8_8x16", "EsimdGrUpMixQ8_32x16",
     "EsimdReduceSiluF16Inj", "EsimdF16Gemm2D8x16Inj", "EsimdF16Gemm2D16x16Inj", "EsimdGrUpMix2D16x16Split",
+    "EsimdMoeK4GuGrp8SwiGlu", "EsimdMoeK4GuGrp16SwiGlu",
+    "EsimdF16Gemm2D32x16Inj", "EsimdGrUpMix2D8x16Batched",
 ]
 
 def main():

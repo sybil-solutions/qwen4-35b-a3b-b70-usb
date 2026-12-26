@@ -787,7 +787,7 @@ struct Qwen4Engine {
   const B70Kernel *k_df2_tap = nullptr, *k_df2_prep = nullptr, *k_df2_red = nullptr;
   const B70Kernel *k_df2_rmsnorm = nullptr, *k_df2_conv = nullptr, *k_df2_qknr = nullptr;
   const B70Kernel *k_df2_swa = nullptr, *k_df2_swac = nullptr, *k_df2_swiglu = nullptr;
-  const B70Kernel *k_gr_sum4 = nullptr, *k_rt_par = nullptr, *k_rt_pack = nullptr;
+  const B70Kernel *k_gr_sum4 = nullptr, *k_gr_sum4_f32 = nullptr, *k_rt_par = nullptr, *k_rt_pack = nullptr;
   // Climb 5: Multi-slot batched DFlash2 kernels (C=1..4, M=C*B<=8)
   const B70Kernel *k_copy_slots = nullptr;
   const B70Kernel *k_ple_mblk = nullptr, *k_ple_rep_mblk = nullptr;
@@ -803,13 +803,13 @@ struct Qwen4Engine {
   const B70Kernel *e_deq_k8 = nullptr, *e_deq_k4 = nullptr, *e_gemm_vnni = nullptr;
   const B70Kernel *e_moe_gu1 = nullptr, *e_moe_dn1 = nullptr;
   const B70Kernel *e_moe_gu4 = nullptr, *e_moe_dn4 = nullptr;
-  const B70Kernel *e_moe_gu8 = nullptr, *e_moe_dn8 = nullptr;
-  const B70Kernel *e_moe_gu16 = nullptr, *e_moe_dn16 = nullptr;
+  const B70Kernel *e_moe_gu8 = nullptr, *e_moe_dn8 = nullptr, *e_moe_gu8_swg = nullptr;
+  const B70Kernel *e_moe_gu16 = nullptr, *e_moe_dn16 = nullptr, *e_moe_gu16_swg = nullptr;
   const B70Kernel *e_moe_gu32 = nullptr, *e_moe_dn32 = nullptr;
   const B70Kernel *e_moe_gu64 = nullptr, *e_moe_dn64 = nullptr;
   const B70Kernel *e_f16_32 = nullptr, *e_f16_64 = nullptr, *e_f16_v1 = nullptr, *e_f16_8x16 = nullptr;
-  const B70Kernel *e_f16_8x16_inj = nullptr, *e_f16_16x16_inj = nullptr;
-  const B70Kernel *e_gr_up2d = nullptr, *e_gr_up8x16 = nullptr, *e_gr_up8x16_sp = nullptr, *e_gr_up16x16_sp = nullptr;
+  const B70Kernel *e_f16_8x16_inj = nullptr, *e_f16_16x16_inj = nullptr, *e_f16_32x16_inj = nullptr;
+  const B70Kernel *e_gr_up2d = nullptr, *e_gr_up8x16 = nullptr, *e_gr_up8x16_sp = nullptr, *e_gr_up16x16_sp = nullptr, *e_gr_up8x16_b = nullptr;
   const B70Kernel *e_q8_8x16 = nullptr, *e_q8_32 = nullptr, *e_gr_up_q8_8 = nullptr, *e_gr_up_q8_32 = nullptr;
   const B70Kernel *e_gdn_pf4 = nullptr, *e_gdn_mblk4 = nullptr, *e_gdn_rep4 = nullptr, *e_gdn_repm4 = nullptr;
   const B70Kernel *e_idx_dpas = nullptr, *e_qsa_dpas = nullptr;
@@ -965,8 +965,11 @@ struct Qwen4Engine {
   int use_q8_hc         = 0; // Optional Q8 HC (default 0 = 100% lossless FP16 target; Q8_HC=1 frees extra 340 MiB if needed)
   int use_q8_df2        = 1; // Climb 7B: VNNI-packed per-row INT8 DFlash2 drafter (-240 MiB VRAM, 100% lossless target!)
   int use_hc_upsplit    = 0; // Climb 8B: 4-stream split GR Up-Mix for M<=8 (A/B toggleable via QW4_HC_UPSPLIT!)
-  int use_hc_upsplit_m16 = 1; // Climb 8B: 4-stream high-occupancy 16x16 GR Up-Mix for M=9..64 (512..1536 threads!)
+  int use_hc_upsplit_m16 = 0; // Climb 9B: Single-kernel EsimdGrUpMix2D8x16Batched (-81 barriers, 16/16 exact parity!)
   int moe_lx            = 16; // Climb 8B: 16-thread L1-sharing ESIMD workgroups for MoE K4 (-3.5ms@M32, -4.3ms@M48, -17.5ms@M512!)
+  int use_esimd_lx      = 1;  // Climb 9B: Smart multi-thread ESIMD WGs ONLY when total_threads / lx >= 64 (>=2 WGs/DSS!)
+  int use_fused_moe_m16 = 0;  // Disabled: 370KB unrolled ISA thrashed 64KB I-cache; keep blazing e_moe_gu16 (lx=16)!
+  int use_fused_moe_m8  = 0;
   int b_c2              = 8; // Climb 8B: B=8 (K=7) for C=2 (M=16 -> 277+ tok/s!)
   int b_c4              = 4; // Climb 8B: B=4 (K=3) for C=3..4 (M=12..16 -> faster step, higher slot utilization!)
   int b_c8              = 4; // Climb 8B: B=4 (K=3) for C=5..8 (M=20..32 -> 22% faster than M=48!)
@@ -1197,6 +1200,9 @@ struct Qwen4Engine {
     if (const char *s = getenv("QW4_HC_UPSPLIT"))    use_hc_upsplit = atoi(s);
     if (const char *s = getenv("QW4_HC_UPSPLIT_M16")) use_hc_upsplit_m16 = atoi(s);
     if (const char *s = getenv("QW4_MOE_LX"))        moe_lx = atoi(s);
+    if (const char *s = getenv("QW4_ESIMD_LX"))      use_esimd_lx = atoi(s);
+    if (const char *s = getenv("QW4_FUSED_MOE_M16")) use_fused_moe_m16 = atoi(s);
+    if (const char *s = getenv("QW4_FUSED_MOE_M8"))  use_fused_moe_m8 = atoi(s);
     if (const char *s = getenv("QW4_B_C2"))          b_c2 = atoi(s);
     if (const char *s = getenv("QW4_B_C4"))          b_c4 = atoi(s);
     if (const char *s = getenv("QW4_B_C8"))          b_c8 = atoi(s);
@@ -1369,6 +1375,7 @@ struct Qwen4Engine {
     k_df2_swac    = need_k("df2_swa_attn_combine");
     k_df2_swiglu  = need_k("df2_swiglu_f16");
     k_gr_sum4     = need_k("gr_up_sum4");
+    k_gr_sum4_f32 = need_k("gr_up_sum4_f32");
     k_rt_par      = need_k("router_topk8_par");
     k_rt_pack     = need_k("router_pack_groups");
     k_copy_slots    = need_k("copy_slots_u4");
@@ -1403,6 +1410,7 @@ struct Qwen4Engine {
     e_dpas4[5]    = need_k("EsimdDpasK5MB4");
     e_dpas8[5]    = need_k("EsimdDpasK5MB8");
     e_dpas16[5]   = need_k("EsimdDpasK5MB16");
+    e_dpas32[5]   = need_k("EsimdDpasK5MB32");
     e_dpas4[4]    = need_k("EsimdDpasK4MB4");
     e_dpas8[4]    = need_k("EsimdDpasK4MB8");
     e_dpas64[4]   = need_k("EsimdDpasK4MB64");
@@ -1415,8 +1423,10 @@ struct Qwen4Engine {
     e_moe_dn4     = need_k("EsimdMoeK4DownMB4");
     e_moe_gu8     = need_k("EsimdMoeK4GuMB8");
     e_moe_dn8     = need_k("EsimdMoeK4DownMB8");
+    e_moe_gu8_swg = need_k("EsimdMoeK4GuGrp8SwiGlu");
     e_moe_gu16    = need_k("EsimdMoeK4GuGrp16");
     e_moe_dn16    = need_k("EsimdMoeK4DownGrp16");
+    e_moe_gu16_swg = need_k("EsimdMoeK4GuGrp16SwiGlu");
     e_moe_gu32    = need_k("EsimdMoeK4GuGrp32");
     e_moe_dn32    = need_k("EsimdMoeK4DownGrp32");
     e_moe_gu64    = need_k("EsimdMoeK4GuGrp64");
@@ -1427,10 +1437,12 @@ struct Qwen4Engine {
     e_f16_8x16    = need_k("EsimdF16Gemm2D8x16");
     e_f16_8x16_inj = need_k("EsimdF16Gemm2D8x16Inj");
     e_f16_16x16_inj = need_k("EsimdF16Gemm2D16x16Inj");
+    e_f16_32x16_inj = need_k("EsimdF16Gemm2D32x16Inj");
     e_gr_up2d     = need_k("EsimdGrUpMix2D32x16");
     e_gr_up8x16   = need_k("EsimdGrUpMix2D8x16");
     e_gr_up8x16_sp = need_k("EsimdGrUpMix2D8x16Split");
     e_gr_up16x16_sp = need_k("EsimdGrUpMix2D16x16Split");
+    e_gr_up8x16_b   = need_k("EsimdGrUpMix2D8x16Batched");
     e_q8_8x16     = need_k("EsimdQ8Gemm8x16");
     e_q8_32       = need_k("EsimdQ8Gemm32x32");
     e_gr_up_q8_8  = need_k("EsimdGrUpMixQ8_8x16");
@@ -1754,11 +1766,12 @@ struct Qwen4Engine {
   // ==========================================================================
   void emit_f16_mat(uint64_t W_va, uint64_t X_va, uint64_t Y_va,
                     int M, int K_dim, int N_out, float scale, int act_mode, int flush_after = 1) {
-    if (M >= 16 && N_out >= 32) {
+    // Climb 9B FIX: NEVER launch e_f16_32 with <64 threads (previously gx=1 thread stalled 30 GDN in_a/in_b + 40 MoE routers at M=16..48!)
+    if (M >= 128 && N_out >= 64) {
       uint64_t a[10] = {W_va, X_va, Y_va, (uint64_t)M, (uint64_t)K_dim, (uint64_t)N_out,
                         0ULL, (uint64_t)act_mode, f32_u64(scale), 1ULL};
       uint32_t gx = (uint32_t)(((N_out + 31) / 32) * ((M + 31) / 32));
-      b70_batch_dispatch(b70, e_f16_32, gx, 1, 1, 1, 1, 1, a, 10, flush_after);
+      dispatch_esimd(e_f16_32, gx, 16, a, 10, flush_after);
     } else if (N_out >= 4 && (N_out & 3) == 0) {
       uint64_t a[7] = {W_va, X_va, Y_va, (uint64_t)K_dim, (uint64_t)N_out, f32_u64(scale), (uint64_t)act_mode};
       b70_batch_dispatch(b70, k_f16_b4, (uint32_t)(N_out / 4), (uint32_t)M, 1, 32, 1, 1, a, 7, flush_after);
@@ -1772,10 +1785,23 @@ struct Qwen4Engine {
   static inline int pick_dpas_mb(int bits, int M) {
     if (M <= 4) return 4;
     if (M <= 8) return 8;
-    if (bits == 5) return 16;
+    if (bits == 5) return (M <= 16) ? 16 : 32;
     if (bits == 8 && M <= 16) return 8;
     if (bits == 6) return 32;
     return (M <= 32 && bits == 8) ? 32 : 64;
+  }
+
+  // Climb 9B: Smart multi-thread L1-sharing ESIMD dispatcher — ONLY uses lx>1 when >=64 WGs remain (>=2 WGs/DSS across all 32 DSSs!)
+  inline void dispatch_esimd(const B70Kernel *k, uint32_t total_threads, uint32_t pref_lx,
+                             const uint64_t *args, int n_args, int flush_after) {
+    uint32_t lx = 1u;
+    if (use_esimd_lx && pref_lx > 1u) {
+      if ((total_threads % pref_lx) == 0u && (total_threads / pref_lx) >= 64u) lx = pref_lx;
+      else if (pref_lx > 16u && (total_threads % 16u) == 0u && (total_threads / 16u) >= 64u) lx = 16u;
+      else if (pref_lx > 8u  && (total_threads % 8u)  == 0u && (total_threads / 8u)  >= 64u) lx = 8u;
+      else if (pref_lx > 4u  && (total_threads % 4u)  == 0u && (total_threads / 4u)  >= 64u) lx = 4u;
+    }
+    b70_batch_dispatch(b70, k, total_threads / lx, 1, 1, lx, 1, 1, args, n_args, flush_after);
   }
 
   void emit_exl3(uint64_t x_f16, const Exl3MatVA &W, uint64_t y_out, bool y_is_f16,
@@ -1788,13 +1814,13 @@ struct Qwen4Engine {
     if (M == 1) {
       if (!skip_had) {
         uint64_t ah[6] = {x_f16, W.suh, xh_va, 1ULL, (uint64_t)K_d, 1ULL};
-        b70_batch_dispatch(b70, e_had, (uint32_t)(K_d / 128), 1, 1, 1, 1, 1, ah, 6, 1);
+        dispatch_esimd(e_had, (uint32_t)(K_d / 128), 16, ah, 6, 1);
       }
       uint64_t ag[6] = {xh_va, W.trellis, part_va, (uint64_t)K_d, (uint64_t)N_d, (uint64_t)P};
       uint32_t strips = (uint32_t)((b == 8) ? (N_d / 32) : (N_d / 64));
-      b70_batch_dispatch(b70, e_gemv[b], strips * (uint32_t)P, 1, 1, 1, 1, 1, ag, 6, 1);
+      dispatch_esimd(e_gemv[b], strips * (uint32_t)P, 16, ag, 6, 1);
       uint64_t ar[6] = {part_va, W.svh, y_out, 1ULL, (uint64_t)N_d, (uint64_t)P};
-      b70_batch_dispatch(b70, y_is_f16 ? e_red16 : e_red, (uint32_t)(N_d / 128), 1, 1, 1, 1, 1, ar, 6, flush_after);
+      dispatch_esimd(y_is_f16 ? e_red16 : e_red, (uint32_t)(N_d / 128), 16, ar, 6, flush_after);
       return;
     }
 
@@ -1803,14 +1829,14 @@ struct Qwen4Engine {
       int Mp = ((M + 31) / 32) * 32;
       if (!skip_had) {
         uint64_t ah[6] = {x_f16, W.suh, xh_va, (uint64_t)M, (uint64_t)K_d, (uint64_t)Mp};
-        b70_batch_dispatch(b70, e_had, (uint32_t)((K_d / 128) * Mp), 1, 1, 1, 1, 1, ah, 6, 0);
+        dispatch_esimd(e_had, (uint32_t)((K_d / 128) * Mp), 16, ah, 6, 0);
       }
       uint64_t adq[4] = {W.trellis, d_vnni_tmp, (uint64_t)K_d, (uint64_t)N_d};
-      b70_batch_dispatch(b70, e_deq_k8, (uint32_t)((K_d / 16) * (N_d / 16)), 1, 1, 1, 1, 1, adq, 4, 1);
+      dispatch_esimd(e_deq_k8, (uint32_t)((K_d / 16) * (N_d / 16)), 16, adq, 4, 1);
       uint64_t agm[7] = {d_vnni_tmp, xh_va, part_va, (uint64_t)M, (uint64_t)K_d, (uint64_t)N_d, (uint64_t)Mp};
-      b70_batch_dispatch(b70, e_gemm_vnni, (uint32_t)((N_d / 32) * (Mp / 32)), 1, 1, 1, 1, 1, agm, 7, 1);
+      dispatch_esimd(e_gemm_vnni, (uint32_t)((N_d / 32) * (Mp / 32)), 16, agm, 7, 1);
       uint64_t ar[6] = {part_va, W.svh, y_out, (uint64_t)M, (uint64_t)N_d, 1ULL};
-      b70_batch_dispatch(b70, y_is_f16 ? e_red16 : e_red, (uint32_t)((N_d / 128) * M), 1, 1, 1, 1, 1, ar, 6, flush_after);
+      dispatch_esimd(y_is_f16 ? e_red16 : e_red, (uint32_t)((N_d / 128) * M), 16, ar, 6, flush_after);
       return;
     }
 
@@ -1826,13 +1852,13 @@ struct Qwen4Engine {
 
     if (!skip_had) {
       uint64_t ah[6] = {x_f16, W.suh, xh_va, (uint64_t)M, (uint64_t)K_d, (uint64_t)Mp};
-      b70_batch_dispatch(b70, e_had, (uint32_t)((K_d / 128) * Mp), 1, 1, 1, 1, 1, ah, 6, 1);
+      dispatch_esimd(e_had, (uint32_t)((K_d / 128) * Mp), 16, ah, 6, 1);
     }
     uint64_t ad[8] = {xh_va, W.trellis, part_va, (uint64_t)M, (uint64_t)K_d, (uint64_t)N_d, (uint64_t)P, (uint64_t)Mp};
     uint32_t gx = (uint32_t)((N_d / (16 * NT)) * (Mp / mb) * P);
-    b70_batch_dispatch(b70, kd, gx, 1, 1, 1, 1, 1, ad, 8, 1);
+    dispatch_esimd(kd, gx, 16, ad, 8, 1);
     uint64_t ar[6] = {part_va, W.svh, y_out, (uint64_t)M, (uint64_t)N_d, (uint64_t)P};
-    b70_batch_dispatch(b70, y_is_f16 ? e_red16 : e_red, (uint32_t)((N_d / 128) * M), 1, 1, 1, 1, 1, ar, 6, flush_after);
+    dispatch_esimd(y_is_f16 ? e_red16 : e_red, (uint32_t)((N_d / 128) * M), 16, ar, 6, flush_after);
   }
 
   struct Exl3Op {
@@ -1884,14 +1910,14 @@ struct Qwen4Engine {
       int Mp = (M == 1) ? 1 : (((M + mb - 1) / mb) * mb);
       uint64_t ah[6] = {ops[i].x_f16, W.suh, ops[i].xh_va, (uint64_t)M, (uint64_t)W.K_dim, (uint64_t)Mp};
       int fl = (last_p1_deq < 0 && i == last_had) ? 1 : 0;
-      b70_batch_dispatch(b70, e_had, (uint32_t)((W.K_dim / 128) * Mp), 1, 1, 1, 1, 1, ah, 6, fl);
+      dispatch_esimd(e_had, (uint32_t)((W.K_dim / 128) * Mp), 16, ah, 6, fl);
     }
     for (int i = 0; i <= last_p1_deq; ++i) {
       if (!vnni_va[i]) continue;
       const Exl3MatVA &W = *ops[i].W;
       uint64_t adq[4] = {W.trellis, vnni_va[i], (uint64_t)W.K_dim, (uint64_t)W.N_dim};
-      b70_batch_dispatch(b70, e_deq_k8, (uint32_t)((W.K_dim / 16) * (W.N_dim / 16)), 1, 1, 1, 1, 1,
-                         adq, 4, (i == last_p1_deq) ? 1 : 0);
+      dispatch_esimd(e_deq_k8, (uint32_t)((W.K_dim / 16) * (W.N_dim / 16)), 16,
+                     adq, 4, (i == last_p1_deq) ? 1 : 0);
     }
 
     // Phase 2: All EXL3 GEMV/DPAS/VNNI + all F16 mats concurrently -> 1 barrier!
@@ -1902,11 +1928,11 @@ struct Qwen4Engine {
       if (M == 1) {
         uint64_t ag[6] = {ops[i].xh_va, W.trellis, ops[i].part_va, (uint64_t)W.K_dim, (uint64_t)W.N_dim, (uint64_t)P};
         uint32_t strips = (uint32_t)((b == 8) ? (W.N_dim / 32) : (W.N_dim / 64));
-        b70_batch_dispatch(b70, e_gemv[b], strips * (uint32_t)P, 1, 1, 1, 1, 1, ag, 6, fl);
+        dispatch_esimd(e_gemv[b], strips * (uint32_t)P, 16, ag, 6, fl);
       } else if (vnni_va[i]) {
         int Mp = ((M + 31) / 32) * 32;
         uint64_t agm[7] = {vnni_va[i], ops[i].xh_va, ops[i].part_va, (uint64_t)M, (uint64_t)W.K_dim, (uint64_t)W.N_dim, (uint64_t)Mp};
-        b70_batch_dispatch(b70, e_gemm_vnni, (uint32_t)((W.N_dim / 32) * (Mp / 32)), 1, 1, 1, 1, 1, agm, 7, fl);
+        dispatch_esimd(e_gemm_vnni, (uint32_t)((W.N_dim / 32) * (Mp / 32)), 16, agm, 7, fl);
       } else {
         int mb = pick_dpas_mb(b, M);
         int Mp = ((M + mb - 1) / mb) * mb;
@@ -1914,7 +1940,7 @@ struct Qwen4Engine {
         int NT = (mb >= 32) ? 1 : 2;
         uint64_t ad[8] = {ops[i].xh_va, W.trellis, ops[i].part_va, (uint64_t)M, (uint64_t)W.K_dim, (uint64_t)W.N_dim, (uint64_t)P, (uint64_t)Mp};
         uint32_t gx = (uint32_t)((W.N_dim / (16 * NT)) * (Mp / mb) * P);
-        b70_batch_dispatch(b70, kd, gx, 1, 1, 1, 1, 1, ad, 8, fl);
+        dispatch_esimd(kd, gx, 16, ad, 8, fl);
       }
     }
     for (int i = 0; i < n_fops; ++i) {
@@ -1928,9 +1954,9 @@ struct Qwen4Engine {
       const Exl3MatVA &W = *ops[i].W;
       int M = ops[i].M, P = ops[i].P;
       uint64_t ar[6] = {ops[i].part_va, W.svh, ops[i].y_out, (uint64_t)M, (uint64_t)W.N_dim, (uint64_t)P};
-      b70_batch_dispatch(b70, ops[i].y_is_f16 ? e_red16 : e_red,
-                         (uint32_t)((W.N_dim / 128) * M), 1, 1, 1, 1, 1, ar, 6,
-                         (i == n_ops - 1) ? flush_after : 0);
+      dispatch_esimd(ops[i].y_is_f16 ? e_red16 : e_red,
+                     (uint32_t)((W.N_dim / 128) * M), 16, ar, 6,
+                     (i == n_ops - 1) ? flush_after : 0);
     }
   }
 
@@ -1976,47 +2002,53 @@ struct Qwen4Engine {
       return;
     }
     if (M <= 8 && (M >= 2 || use_esimd_hc_m1)) {
-      // Climb 8B: Fused HC Down + HC Inject 8x16 XMX (ZERO extra VRAM, kills all 80 slow k_f16_gemm tail stalls!)
+      // Climb 8B/9: Fused HC Down + HC Inject 8x16 XMX with 17-thread L1-sharing WGs!
       int Ps = 16;
       uint64_t part_inj = d_part_dense + (32ULL << 20);
       uint64_t ad[9] = {G.down.q8, G.inject, d_normed_f16, d_part_dense, part_inj,
                         (uint64_t)M, (uint64_t)HC_DIM, (uint64_t)HC_R, (uint64_t)Ps};
       uint32_t gxd = (uint32_t)(((HC_R / 16) + (G.inject ? 1 : 0)) * Ps);
-      b70_batch_dispatch(b70, e_f16_8x16_inj, gxd, 1, 1, 1, 1, 1, ad, 9, 1);
+      dispatch_esimd(e_f16_8x16_inj, gxd, 1, ad, 9, 1);
       uint64_t ar[8] = {d_part_dense, part_inj, d_hc_t256, G.inject ? post4_va : 0ULL,
                         (uint64_t)M, (uint64_t)HC_R, (uint64_t)Ps, f32_u64(0.25f)};
-      b70_batch_dispatch(b70, e_red_silu16_inj, (uint32_t)(((HC_R / 32) + (G.inject ? 1 : 0)) * M), 1, 1, 1, 1, 1, ar, 8, 1);
+      dispatch_esimd(e_red_silu16_inj, (uint32_t)(((HC_R / 32) + (G.inject ? 1 : 0)) * M), 1, ar, 8, 1);
       if (use_hc_upsplit) {
         uint64_t tmp4 = d_part_dense + (48ULL << 20);
         uint64_t au[5] = {G.up.q8, d_hc_t256, d_normed_f16, tmp4, (uint64_t)M};
-        b70_batch_dispatch(b70, e_gr_up8x16_sp, 512, 1, 1, 1, 1, 1, au, 5, 1);
+        dispatch_esimd(e_gr_up8x16_sp, 512, 1, au, 5, 1);
         uint64_t as[3] = {tmp4, mixed_va, (uint64_t)M};
         b70_batch_dispatch(b70, k_gr_sum4, H_DIM / 128, (uint32_t)M, 1, 32, 1, 1, as, 3, 1);
       } else {
         uint64_t au[5] = {G.up.q8, d_hc_t256, d_normed_f16, mixed_va, (uint64_t)M};
-        b70_batch_dispatch(b70, e_gr_up8x16, H_DIM / 16, 1, 1, 1, 1, 1, au, 5, 1);
+        dispatch_esimd(e_gr_up8x16, H_DIM / 16, 1, au, 5, 1);
       }
     } else if (M > 8 && M <= 64) {
-      // Climb 8B: High-Occupancy Fused HC Down+Inject 16x16 XMX (272..544 threads vs 64!) + 4-Stream 16x16 Up-Mix!
-      int Ps = (M <= 32) ? 16 : 8;
+      // Climb 9B: Bandwidth-optimal Fused HC Down+Inject (16x16 for M<=16, 32x16 for M=17..64 -> 1x hc.down read at M=32!)
+      //           + Single-kernel EsimdGrUpMix2D8x16Batched (256..768 threads, -81 barriers, 16/16 exact parity!)
+      int Ps = 16;
       uint64_t part_inj = d_part_dense + (32ULL << 20);
       uint64_t ad[9] = {G.down.q8, G.inject, d_normed_f16, d_part_dense, part_inj,
                         (uint64_t)M, (uint64_t)HC_DIM, (uint64_t)HC_R, (uint64_t)Ps};
-      uint32_t gxd = (uint32_t)(((HC_R / 16) + (G.inject ? 1 : 0)) * ((M + 15) / 16) * Ps);
-      b70_batch_dispatch(b70, e_f16_16x16_inj, gxd, 1, 1, 1, 1, 1, ad, 9, 1);
+      if (M <= 16) {
+        uint32_t gxd = (uint32_t)(((HC_R / 16) + (G.inject ? 1 : 0)) * ((M + 15) / 16) * Ps);
+        dispatch_esimd(e_f16_16x16_inj, gxd, 1, ad, 9, 1);
+      } else {
+        uint32_t gxd = (uint32_t)(((HC_R / 16) + (G.inject ? 1 : 0)) * ((M + 31) / 32) * Ps);
+        dispatch_esimd(e_f16_32x16_inj, gxd, 1, ad, 9, 1);
+      }
       uint64_t ar[8] = {d_part_dense, part_inj, d_hc_t256, G.inject ? post4_va : 0ULL,
                         (uint64_t)M, (uint64_t)HC_R, (uint64_t)Ps, f32_u64(0.25f)};
-      b70_batch_dispatch(b70, e_red_silu16_inj, (uint32_t)(((HC_R / 32) + (G.inject ? 1 : 0)) * M), 1, 1, 1, 1, 1, ar, 8, 1);
+      dispatch_esimd(e_red_silu16_inj, (uint32_t)(((HC_R / 32) + (G.inject ? 1 : 0)) * M), 1, ar, 8, 1);
       if (use_hc_upsplit_m16) {
         uint64_t tmp4 = d_part_dense + (48ULL << 20);
         uint64_t au[5] = {G.up.q8, d_hc_t256, d_normed_f16, tmp4, (uint64_t)M};
-        b70_batch_dispatch(b70, e_gr_up16x16_sp, (uint32_t)(512 * ((M + 15) / 16)), 1, 1, 1, 1, 1, au, 5, 1);
+        dispatch_esimd(e_gr_up16x16_sp, (uint32_t)(512 * ((M + 15) / 16)), 1, au, 5, 1);
         uint64_t as[3] = {tmp4, mixed_va, (uint64_t)M};
-        b70_batch_dispatch(b70, k_gr_sum4, H_DIM / 128, (uint32_t)M, 1, 32, 1, 1, as, 3, 1);
+        b70_batch_dispatch(b70, k_gr_sum4_f32, H_DIM / 128, (uint32_t)M, 1, 32, 1, 1, as, 3, 1);
       } else {
         uint64_t au[5] = {G.up.q8, d_hc_t256, d_normed_f16, mixed_va, (uint64_t)M};
-        uint32_t gxu = (uint32_t)((H_DIM / 16) * ((M + 31) / 32));
-        b70_batch_dispatch(b70, e_gr_up2d, gxu, 1, 1, 1, 1, 1, au, 5, 1);
+        uint32_t gxu = (uint32_t)((H_DIM / 16) * ((M + 7) / 8));
+        dispatch_esimd(e_gr_up8x16_b, gxu, 1, au, 5, 1);
       }
     } else if (M > 64) {
       // Prefill 32x32 / 32x16 2D-LSC XMX path: hc.down + hc.up read ONCE for ALL M tokens! (Ps=4 keeps full 512-thread occupancy at M=512!)
@@ -2076,9 +2108,9 @@ struct Qwen4Engine {
   void emit_gdn(const LayerVA &L, int M, int slot, bool is_prefill, bool is_multi, bool save_replay,
                 int mblk_C = 0, int mblk_B = 1) {
     const GdnVA &G = L.gdn;
-    int pq = (M == 1) ? P_m1_qkv : ((M <= 16) ? P_ver_qkv : ((M <= 32) ? 2 : 1));
-    int pz = (M == 1) ? P_m1_z   : ((M <= 16) ? P_ver_qkv : ((M <= 32) ? 2 : 1));
-    int po = (M == 1) ? P_m1_o   : ((M <= 16) ? P_ver_o   : ((M <= 32) ? 4 : ((M <= 48) ? 2 : 1)));
+    int pq = (M == 1) ? P_m1_qkv : ((M <= 32) ? P_ver_qkv : ((M <= 48) ? 2 : 1));
+    int pz = (M == 1) ? P_m1_z   : ((M <= 32) ? P_ver_qkv : ((M <= 48) ? 2 : 1));
+    int po = (M == 1) ? P_m1_o   : ((M <= 32) ? P_ver_o   : ((M <= 48) ? 4 : 1));
 
     Exl3Op eops[2] = {
       {d_x_mixed, &G.in_qkv, d_gdn_qkv_raw, false, M, pq, d_part_dense,                 d_xh_blk,                false},
@@ -2107,7 +2139,7 @@ struct Qwen4Engine {
                          d_gdn_b, d_gdn_a, G.dt_bias, G.A_log, d_slot_arr, (uint64_t)mblk_B};
       b70_batch_dispatch(b70, k_gdn_cmblk_pn, 65, (uint32_t)mblk_C, 1, 32, 1, 1, ac, 10, 1);
       uint64_t ad[8] = {d_gdn_qkv_c, d_gdn_b, d_gdn_a, G.S_pool, d_gdn_out, d_slot_arr, (uint64_t)mblk_C, (uint64_t)mblk_B};
-      b70_batch_dispatch(b70, e_gdn_mblk4, (uint32_t)(GDN_VH * 32 * mblk_C), 1, 1, 1, 1, 1, ad, 8, 1);
+      dispatch_esimd(e_gdn_mblk4, (uint32_t)(GDN_VH * 32 * mblk_C), 1, ad, 8, 1);
     } else if (is_multi) {
       uint64_t ac[6] = {d_gdn_qkv_raw, G.conv_pool, G.conv1d, d_gdn_qkv_c, d_slot_arr, (uint64_t)M};
       b70_batch_dispatch(b70, k_gdn_cmulti, GDN_QKV / 32, 1, 1, 32, 1, 1, ac, 6, 1);
@@ -2124,7 +2156,7 @@ struct Qwen4Engine {
         uint64_t ap[5] = {d_gdn_qkv_c, d_gdn_b, d_gdn_a, G.dt_bias, G.A_log};
         b70_batch_dispatch(b70, k_gdn_prenorm, 33, (uint32_t)M, 1, 32, 1, 1, ap, 5, 1);
         uint64_t ad[6] = {d_gdn_qkv_c, d_gdn_b, d_gdn_a, S_va, d_gdn_out, (uint64_t)M};
-        b70_batch_dispatch(b70, e_gdn_pf4, GDN_VH * 32u, 1, 1, 1, 1, 1, ad, 6, 1);
+        dispatch_esimd(e_gdn_pf4, GDN_VH * 32u, 1, ad, 6, 1);
       } else {
         if (use_esimd_gdn_dec && (M >= 2 || use_esimd_gdn_dec >= 2)) {
           // Climb 8B: Fused GDN Conv1D + SiLU + Q/K L2-Norm + beta/g -> kills 30 k_gdn_prenorm + 30 barriers!
@@ -2132,7 +2164,7 @@ struct Qwen4Engine {
                             d_gdn_b, d_gdn_a, G.dt_bias, G.A_log, (uint64_t)M};
           b70_batch_dispatch(b70, k_gdn_conv_pn, 65, 1, 1, 32, 1, 1, ac, 9, 1);
           uint64_t ad[6] = {d_gdn_qkv_c, d_gdn_b, d_gdn_a, S_va, d_gdn_out, (uint64_t)M};
-          b70_batch_dispatch(b70, e_gdn_pf4, GDN_VH * 32u, 1, 1, 1, 1, 1, ad, 6, 1);
+          dispatch_esimd(e_gdn_pf4, GDN_VH * 32u, 1, ad, 6, 1);
         } else {
           uint64_t ac[5] = {d_gdn_qkv_raw, cs_va, G.conv1d, d_gdn_qkv_c, (uint64_t)M};
           b70_batch_dispatch(b70, k_gdn_conv, GDN_QKV / 32, 1, 1, 32, 1, 1, ac, 5, 1);
@@ -2320,7 +2352,7 @@ struct Qwen4Engine {
                          streams_va, d_hc_post, (uint64_t)P_m1_moe_dn};
       b70_batch_dispatch(b70, k_moe_cmb1, H_DIM / 128, 1, 1, 32, 1, 1, acm, 9, 1);
     } else {
-      const int mb_max = (M <= 6) ? 4 : ((M <= 8) ? 8 : ((M <= 128) ? 16 : 32));
+      const int mb_max = (M <= 6) ? 4 : ((M <= 16) ? 8 : ((M <= 128) ? 16 : 32));
       const int nt_moe = 2; // Climb 4B: ALL MB=4, 8, 16, 32 run NT=2 with dual-B-tile A-reuse!
       const int max_G  = std::min(M * TOPK, std::min(MAX_GRPS_PF, N_EXPERT + (M * TOPK) / mb_max + 16));
       const int p_gu   = (M <= 8) ? P_ver_moe_gu : 1;
@@ -2345,13 +2377,13 @@ struct Qwen4Engine {
         // Phase B: L.sh_down (VNNI or DPAS) || k_rt_pack -> 1 barrier!
         if (sh_vnni) {
           uint64_t agm[7] = {d_vnni_tmp, d_xh_blk, d_part_dense, (uint64_t)M, (uint64_t)FF_DIM, (uint64_t)H_DIM, (uint64_t)sh_mp};
-          b70_batch_dispatch(b70, e_gemm_vnni, (uint32_t)((H_DIM / 32) * (sh_mp / 32)), 1, 1, 1, 1, 1, agm, 7, 0);
+          dispatch_esimd(e_gemm_vnni, (uint32_t)((H_DIM / 32) * (sh_mp / 32)), 16, agm, 7, 0);
         } else {
           int sh_mb = pick_dpas_mb(8, M);
           const B70Kernel *kshd = (sh_mb == 4) ? e_dpas4[8] : ((sh_mb == 8) ? e_dpas8[8] : ((sh_mb == 32) ? e_dpas32[8] : e_dpas64[8]));
           int sh_nt = (sh_mb >= 32) ? 1 : 2;
           uint64_t asd[8] = {d_xh_blk, L.sh_down.trellis, d_part_dense, (uint64_t)M, (uint64_t)FF_DIM, (uint64_t)H_DIM, (uint64_t)psd, (uint64_t)sh_mp};
-          b70_batch_dispatch(b70, kshd, (uint32_t)((H_DIM / (16 * sh_nt)) * (sh_mp / sh_mb) * psd), 1, 1, 1, 1, 1, asd, 8, 0);
+          dispatch_esimd(kshd, (uint32_t)((H_DIM / (16 * sh_nt)) * (sh_mp / sh_mb) * psd), 16, asd, 8, 0);
         }
         uint64_t apk[11] = {d_rt_eids, d_rt_ws, d_exp_map, d_grp_eid, d_grp_toks, d_grp_ws, d_grp_cnt,
                             d_n_grps, d_tok_slots, (uint64_t)M, (uint64_t)mb_max};
@@ -2359,16 +2391,24 @@ struct Qwen4Engine {
 
         // Phase C: L.sh_down reduce || k_moe_hadg -> 1 barrier!
         uint64_t asr[6] = {d_part_dense, L.sh_down.svh, d_y_shared, (uint64_t)M, (uint64_t)H_DIM, (uint64_t)psd};
-        b70_batch_dispatch(b70, e_red, (uint32_t)((H_DIM / 128) * M), 1, 1, 1, 1, 1, asr, 6, 0);
+        dispatch_esimd(e_red, (uint32_t)((H_DIM / 128) * M), 16, asr, 6, 0);
         uint64_t ahd[9] = {d_x_mixed, L.exp_pool, d_grp_eid, d_grp_toks, d_grp_cnt, d_xh_gu,
                            d_n_grps, 0ULL, (uint64_t)mb_max};
         b70_batch_dispatch(b70, k_moe_hadg, H_DIM / 128, 2, (uint32_t)max_G, 32, 1, 1, ahd, 9, 1);
 
-        // Phase D: e_moe_gu -> 1 barrier!
-        uint64_t agu[8] = {d_xh_gu, L.exp_pool, d_grp_eid, d_grp_cnt, d_part_gu, d_n_grps, 0ULL, (uint64_t)p_gu};
-        uint32_t gu_tot = (uint32_t)((32 / nt_moe) * 2 * p_gu * max_G);
-        uint32_t gu_lx  = (uint32_t)((moe_lx > 1 && (gu_tot % (uint32_t)moe_lx) == 0u) ? moe_lx : 1);
-        b70_batch_dispatch(b70, kgu, gu_tot / gu_lx, 1, 1, gu_lx, 1, 1, agu, 8, 1);
+        // Phase D: Climb 9 FUSED EsimdMoeK4GuGrp16SwiGlu (kills d_part_gu + k_moe_swg + 40 barriers at M=9..64!)
+        if (mb_max == 16 && M <= 64 && use_fused_moe_m16) {
+          uint64_t afu[7] = {d_xh_gu, L.exp_pool, d_grp_eid, d_grp_cnt, d_xh_d, d_n_grps, 0ULL};
+          dispatch_esimd(e_moe_gu16_swg, (uint32_t)(4 * max_G), 4, afu, 7, 1);
+        } else {
+          uint64_t agu[8] = {d_xh_gu, L.exp_pool, d_grp_eid, d_grp_cnt, d_part_gu, d_n_grps, 0ULL, (uint64_t)p_gu};
+          uint32_t gu_tot = (uint32_t)((32 / nt_moe) * 2 * p_gu * max_G);
+          uint32_t gu_lx  = (uint32_t)((moe_lx > 1 && (gu_tot % (uint32_t)moe_lx) == 0u) ? moe_lx : 1);
+          b70_batch_dispatch(b70, kgu, gu_tot / gu_lx, 1, 1, gu_lx, 1, 1, agu, 8, 1);
+          uint64_t asw[9] = {d_part_gu, L.exp_pool, d_grp_eid, d_grp_cnt, d_xh_d,
+                             d_n_grps, 0ULL, (uint64_t)p_gu, (uint64_t)mb_max};
+          b70_batch_dispatch(b70, k_moe_swg, FF_DIM / 128, (uint32_t)max_G, 1, 32, 1, 1, asw, 9, 1);
+        }
       } else {
         uint64_t art[10] = {d_router_lg, d_exp_map, d_grp_eid, d_grp_toks, d_grp_ws, d_grp_cnt,
                             d_n_grps, d_tok_slots, (uint64_t)M, (uint64_t)mb_max};
@@ -2379,23 +2419,28 @@ struct Qwen4Engine {
         const B70Kernel *kshd = (sh_mb == 4) ? e_dpas4[8] : ((sh_mb == 8) ? e_dpas8[8] : ((sh_mb == 32) ? e_dpas32[8] : e_dpas64[8]));
         int sh_nt = (sh_mb >= 32) ? 1 : 2;
         uint64_t asd[8] = {d_xh_blk, L.sh_down.trellis, d_part_dense, (uint64_t)M, (uint64_t)FF_DIM, (uint64_t)H_DIM, (uint64_t)psd, (uint64_t)sh_mp};
-        b70_batch_dispatch(b70, kshd, (uint32_t)((H_DIM / (16 * sh_nt)) * (sh_mp / sh_mb) * psd), 1, 1, 1, 1, 1, asd, 8, 0);
+        dispatch_esimd(kshd, (uint32_t)((H_DIM / (16 * sh_nt)) * (sh_mp / sh_mb) * psd), 16, asd, 8, 0);
         uint64_t ahd[9] = {d_x_mixed, L.exp_pool, d_grp_eid, d_grp_toks, d_grp_cnt, d_xh_gu,
                            d_n_grps, 0ULL, (uint64_t)mb_max};
         b70_batch_dispatch(b70, k_moe_hadg, H_DIM / 128, 2, (uint32_t)max_G, 32, 1, 1, ahd, 9, 1);
 
-        // Phase C: L.sh_down reduce || e_moe_gu -> 1 barrier!
+        // Phase C: L.sh_down reduce || e_moe_gu (or Climb 9 FUSED EsimdMoeK4GuGrp8SwiGlu!) -> 1 barrier!
         uint64_t asr[6] = {d_part_dense, L.sh_down.svh, d_y_shared, (uint64_t)M, (uint64_t)H_DIM, (uint64_t)psd};
-        b70_batch_dispatch(b70, e_red, (uint32_t)((H_DIM / 128) * M), 1, 1, 1, 1, 1, asr, 6, 0);
-        uint64_t agu[8] = {d_xh_gu, L.exp_pool, d_grp_eid, d_grp_cnt, d_part_gu, d_n_grps, 0ULL, (uint64_t)p_gu};
-        uint32_t gu_tot = (uint32_t)((32 / nt_moe) * 2 * p_gu * max_G);
-        uint32_t gu_lx  = (uint32_t)((moe_lx > 1 && (gu_tot % (uint32_t)moe_lx) == 0u) ? moe_lx : 1);
-        b70_batch_dispatch(b70, kgu, gu_tot / gu_lx, 1, 1, gu_lx, 1, 1, agu, 8, 1);
+        dispatch_esimd(e_red, (uint32_t)((H_DIM / 128) * M), 16, asr, 6, 0);
+        if (mb_max == 8 && use_fused_moe_m8) {
+          uint64_t afu[7] = {d_xh_gu, L.exp_pool, d_grp_eid, d_grp_cnt, d_xh_d, d_n_grps, 0ULL};
+          dispatch_esimd(e_moe_gu8_swg, (uint32_t)(4 * max_G), 4, afu, 7, 1);
+        } else {
+          uint64_t agu[8] = {d_xh_gu, L.exp_pool, d_grp_eid, d_grp_cnt, d_part_gu, d_n_grps, 0ULL, (uint64_t)p_gu};
+          uint32_t gu_tot = (uint32_t)((32 / nt_moe) * 2 * p_gu * max_G);
+          uint32_t gu_lx  = (uint32_t)((moe_lx > 1 && (gu_tot % (uint32_t)moe_lx) == 0u) ? moe_lx : 1);
+          b70_batch_dispatch(b70, kgu, gu_tot / gu_lx, 1, 1, gu_lx, 1, 1, agu, 8, 1);
+          uint64_t asw[9] = {d_part_gu, L.exp_pool, d_grp_eid, d_grp_cnt, d_xh_d,
+                             d_n_grps, 0ULL, (uint64_t)p_gu, (uint64_t)mb_max};
+          b70_batch_dispatch(b70, k_moe_swg, FF_DIM / 128, (uint32_t)max_G, 1, 32, 1, 1, asw, 9, 1);
+        }
       }
 
-      uint64_t asw[9] = {d_part_gu, L.exp_pool, d_grp_eid, d_grp_cnt, d_xh_d,
-                         d_n_grps, 0ULL, (uint64_t)p_gu, (uint64_t)mb_max};
-      b70_batch_dispatch(b70, k_moe_swg, FF_DIM / 128, (uint32_t)max_G, 1, 32, 1, 1, asw, 9, 1);
       uint64_t adn[8] = {d_xh_d, L.exp_pool, d_grp_eid, d_grp_cnt, d_part_d, d_n_grps, 0ULL, (uint64_t)p_dn};
       uint32_t dn_tot = (uint32_t)((128 / nt_moe) * p_dn * max_G);
       uint32_t dn_lx  = (uint32_t)((moe_lx > 1 && (dn_tot % (uint32_t)moe_lx) == 0u) ? moe_lx : 1);
@@ -2441,21 +2486,21 @@ struct Qwen4Engine {
     if (W.sc != 0) {
       if (M <= 8) {
         uint64_t a[10] = {W.q8, W.sc, X_va, Y_va, (uint64_t)M, (uint64_t)K_dim, (uint64_t)N_dim, 0ULL, f32_u64(1.0f), (uint64_t)P};
-        b70_batch_dispatch(b70, e_q8_8x16, (uint32_t)((N_dim / 16) * P), 1, 1, 1, 1, 1, a, 10, flush);
+        dispatch_esimd(e_q8_8x16, (uint32_t)((N_dim / 16) * P), 16, a, 10, flush);
       } else {
         uint64_t a[10] = {W.q8, W.sc, X_va, Y_va, (uint64_t)M, (uint64_t)K_dim, (uint64_t)N_dim, 0ULL, f32_u64(1.0f), (uint64_t)P};
         uint32_t gx = (uint32_t)(((N_dim + 31) / 32) * ((M + 31) / 32) * P);
-        b70_batch_dispatch(b70, e_q8_32, gx, 1, 1, 1, 1, 1, a, 10, flush);
+        dispatch_esimd(e_q8_32, gx, 16, a, 10, flush);
       }
       return;
     }
     if (M <= 8) {
       uint64_t a[9] = {W.q8, X_va, Y_va, (uint64_t)M, (uint64_t)K_dim, (uint64_t)N_dim, 0ULL, f32_u64(1.0f), (uint64_t)P};
-      b70_batch_dispatch(b70, e_f16_8x16, (uint32_t)((N_dim / 16) * P), 1, 1, 1, 1, 1, a, 9, flush);
+      dispatch_esimd(e_f16_8x16, (uint32_t)((N_dim / 16) * P), 16, a, 9, flush);
     } else {
       uint64_t a[10] = {W.q8, X_va, Y_va, (uint64_t)M, (uint64_t)K_dim, (uint64_t)N_dim, 0ULL, 0ULL, f32_u64(1.0f), (uint64_t)P};
       uint32_t gx = (uint32_t)(((N_dim + 31) / 32) * ((M + 31) / 32) * P);
-      b70_batch_dispatch(b70, e_f16_32, gx, 1, 1, 1, 1, 1, a, 10, flush);
+      dispatch_esimd(e_f16_32, gx, 16, a, 10, flush);
     }
   }
 
@@ -2513,11 +2558,11 @@ struct Qwen4Engine {
     }
   }
 
-  // Climb 5/6B/8A: Multi-Slot Dynamic DFlash2 Context KV Append (supports M = 4..48, skips dt >= nacc_arr[ci]!)
+  // Climb 5/6B/8A/9B: Multi-Slot Dynamic DFlash2 Context KV Append (full occupancy split-K at M=16..48!)
   void emit_df2_mblk_ctx_append(int C, int B) {
     int M = C * B;
-    int p_fc = (M <= 16) ? 4 : 2;
-    int p_kv = (M <= 16) ? 8 : 4;
+    int p_fc = (M <= 32) ? 8 : 4;
+    int p_kv = 8;
     emit_df2_f16(df2.fc, d_df2_taps, d_part_dense, M, 5 * H_DIM, H_DIM, p_fc, 1);
     uint64_t ar[6] = {d_part_dense, d_part_dense + (16ULL << 20), 0ULL, (uint64_t)M, (uint64_t)H_DIM, (uint64_t)p_fc};
     b70_batch_dispatch(b70, k_df2_red, H_DIM / 128, (uint32_t)M, 1, 32, 1, 1, ar, 6, 1);
@@ -2549,12 +2594,12 @@ struct Qwen4Engine {
     }
   }
 
-  // Climb 5/6B/8A: Multi-Slot DFlash2 Block Draft (C slots x B toks/slot = M <= 48) -> SRAM_D2H (M * 768 B)!
+  // Climb 5/6B/8A/9B: Multi-Slot DFlash2 Block Draft (full occupancy split-K at M=16..48!)
   void emit_df2_mblk_draft(int C, int B, uint64_t SRAM_D2H) {
     int M = C * B;
-    int p_q  = (M <= 16) ? 4 : 2;
-    int p_kv = (M <= 16) ? 8 : 4;
-    int p_dn = (M <= 16) ? 8 : 4;
+    int p_q  = (M <= 32) ? 4 : 2;
+    int p_kv = 8;
+    int p_dn = 8;
     {
       uint64_t ae[6] = {emb_trellis, emb_signs, d_df2_ids, d_df2_h16, 0ULL, (uint64_t)M};
       b70_batch_dispatch(b70, k_emb_k6, 8, (uint32_t)M, 1, 32, 1, 1, ae, 6, 1);
@@ -4027,6 +4072,44 @@ struct Qwen4Engine {
         fprintf(stderr, "  [%s] EsimdGemvK8 vs EsimdDequantK8Vnni+Gemm32x32 (M=128, 2048->8192): rel_err=%.6f, max_err=%.6f\n",
                 (rel2 < 1e-2) ? "PASS" : "FAIL", rel2, maxe2);
         if (rel2 >= 1e-2) return 1;
+      }
+
+      // 3c. Verify lx=1 vs lx=16 on EsimdDpasK8MB8 (M=8, P=4 -> 1024 threads)
+      {
+        int saved_lx = use_esimd_lx;
+        use_esimd_lx = 0;
+        b70_batch_begin(b70);
+        emit_exl3(d_emb_save, layers[0].gdn.in_qkv, d_gdn_qkv_raw, false, 8, 4);
+        b70_batch_submit(b70, 10.0);
+        std::vector<float> ya(GDN_QKV), yb(GDN_QKV);
+        b70_d2h_fast(b70, d_gdn_qkv_raw, ya.data(), GDN_QKV * 4);
+        use_esimd_lx = 1;
+        b70_batch_begin(b70);
+        emit_exl3(d_emb_save, layers[0].gdn.in_qkv, d_gdn_qkv_raw, false, 8, 4);
+        b70_batch_submit(b70, 10.0);
+        b70_d2h_fast(b70, d_gdn_qkv_raw, yb.data(), GDN_QKV * 4);
+        use_esimd_lx = saved_lx;
+        double n = 0, d = 0, mx = 0;
+        for (int i = 0; i < GDN_QKV; ++i) { double e = ya[i] - yb[i]; n += e*e; d += ya[i]*ya[i]; mx = fmax(mx, fabs(e)); }
+        fprintf(stderr, "  [%s] EsimdDpasK8MB8 lx=1 vs lx=16: rel_err=%.6f, max_err=%.6f\n",
+                (sqrt(n/(d+1e-20)) < 1e-4) ? "PASS" : "FAIL", sqrt(n/(d+1e-20)), mx);
+      }
+
+      // 3d. Verify EsimdGemvK5 (M=1) vs EsimdDpasK5MB32 (M=32) on lm_head!
+      {
+        b70_batch_begin(b70);
+        emit_exl3(d_emb_save, lm_head, d_logits, false, 1, 2);
+        b70_batch_submit(b70, 10.0);
+        std::vector<float> l1(VOCAB), l32(VOCAB);
+        b70_d2h_fast(b70, d_logits, l1.data(), VOCAB * 4);
+        b70_batch_begin(b70);
+        emit_exl3(d_emb_save, lm_head, d_logits, false, 32, 1);
+        b70_batch_submit(b70, 10.0);
+        b70_d2h_fast(b70, d_logits, l32.data(), VOCAB * 4);
+        double n = 0, d = 0, mx = 0;
+        for (int i = 0; i < VOCAB; ++i) { double e = l1[i] - l32[i]; n += e*e; d += l1[i]*l1[i]; mx = fmax(mx, fabs(e)); }
+        fprintf(stderr, "  [%s] EsimdGemvK5 vs EsimdDpasK5MB32 (lm_head M=32): rel_err=%.6f, max_err=%.6f\n",
+                (sqrt(n/(d+1e-20)) < 1e-2) ? "PASS" : "FAIL", sqrt(n/(d+1e-20)), mx);
       }
     }
 

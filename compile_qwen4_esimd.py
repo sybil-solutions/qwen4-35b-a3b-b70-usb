@@ -29,6 +29,7 @@ KERNELS = [
     "EsimdDpasK5MB4",
     "EsimdDpasK5MB8",
     "EsimdDpasK5MB16",
+    "EsimdDpasK5MB32",
     "EsimdDpasK4MB4",
     "EsimdDpasK4MB8",
     "EsimdDpasK4MB64",
@@ -68,6 +69,10 @@ KERNELS = [
     "EsimdF16Gemm2D8x16Inj",
     "EsimdF16Gemm2D16x16Inj",
     "EsimdGrUpMix2D16x16Split",
+    "EsimdMoeK4GuGrp8SwiGlu",
+    "EsimdMoeK4GuGrp16SwiGlu",
+    "EsimdF16Gemm2D32x16Inj",
+    "EsimdGrUpMix2D8x16Batched",
 ]
 
 def main():

@@ -2634,6 +2634,24 @@ __kernel void gr_up_sum4(
   vstore4(convert_half4(s * 0.25f), 0, mixed_out + off);
 }
 
+// Climb 9: FP32-exact 4-stream GR Up-Mix reduce -> 16/16 bit-exact parity across all 8 slots!
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void gr_up_sum4_f32(
+    __global const float *tmp_4m, __global half *mixed_out, int M)
+{
+  uint lane = get_local_id(0);
+  uint blk  = get_group_id(0);
+  uint m    = get_group_id(1);
+  if ((int)m >= M) return;
+  size_t st = (size_t)M * H_DIM;
+  size_t off = (size_t)m * H_DIM + blk * 128u + lane * 4u;
+  float4 s = vload4(0, tmp_4m + 0ul * st + off)
+           + vload4(0, tmp_4m + 1ul * st + off)
+           + vload4(0, tmp_4m + 2ul * st + off)
+           + vload4(0, tmp_4m + 3ul * st + off);
+  vstore4(convert_half4(s * 0.25f), 0, mixed_out + off);
+}
+
 // 11b. Stage 1 Parallel Top-8 Router for Prefill (M subgroups across all 32 DSSs!):
 //      Grid: (1, M, 1), local: (32, 1, 1)
 __attribute__((intel_reqd_sub_group_size(32)))

@@ -91,7 +91,7 @@ static double now_sec(void) {
 #define CQ_DOORBELL_VA (CQ_VA_PAGE + 0x00CULL)
 
 #define BB_MAX_DW     (262144)
-#define IND_MAX_B     (1048576)
+#define IND_MAX_B     (2097152)
 #define NUM_BB_SLOTS  16
 #define MAX_USB_OPS   32
 #define PT_HT_CAP     16384
@@ -950,7 +950,7 @@ B70Ctx *b70_open(const char *libusb_path, int reset_gt) {
     free(ring_all);
   }
   {
-    uint64_t sz = 32ULL << 20;
+    uint64_t sz = 48ULL << 20;
     uint64_t va = c->va_low; c->va_low += sz;
     uint64_t vr = vram_alloc(c, sz, PAGE);
     vm_map_4k(c, va, vr, sz, 0, 0);
