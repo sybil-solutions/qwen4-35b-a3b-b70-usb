@@ -169,6 +169,36 @@ struct EsimdReduceSiluF16 {
   }
 };
 
+// Climb 8B: Fused HC Down (SiLU -> FP16) + HC Inject (2*sigmoid -> FP32) Split-K Reduction!
+// Grid 1D = ((N_dim/32) + (Y_inj ? 1 : 0)) * M
+struct EsimdReduceSiluF16Inj {
+  const float* part; const float* part_inj; fp16* Y; float* Y_inj;
+  int M, N_dim, P_split; float scale;
+  void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+    int id = it.get_global_id(0);
+    int n32 = N_dim >> 5;
+    int n_tot = n32 + (Y_inj ? 1 : 0);
+    int nb = id % n_tot;
+    int m  = id / n_tot;
+    if (m >= M) return;
+    if (nb < n32) {
+      simd<float, 32> acc = 0.0f;
+      for (int p = 0; p < P_split; ++p)
+        acc += block_load<float, 32>(part + ((size_t)p * M + m) * N_dim + nb * 32);
+      acc *= scale;
+      acc = acc / (1.0f + sycl::ext::intel::esimd::exp(-acc));
+      block_store<fp16, 32>(Y + (size_t)m * N_dim + nb * 32, convert<fp16>(acc));
+    } else {
+      simd<float, 4> acc = 0.0f;
+      for (int p = 0; p < P_split; ++p)
+        acc += block_load<float, 4>(part_inj + ((size_t)p * M + m) * 4u);
+      acc *= scale;
+      acc = 2.0f / (1.0f + sycl::ext::intel::esimd::exp(-acc));
+      block_store<float, 4>(Y_inj + (size_t)m * 4u, acc);
+    }
+  }
+};
+
 // =========================================================================
 // 2. EXL3 M=1 Fast Vector GEMV (K=4, 5, 6 via Exl3GemvCore; K=8 byte-aligned!)
 // =========================================================================
@@ -1176,6 +1206,167 @@ struct EsimdGrUpMix2D8x16 {
   }
 };
 
+// Climb 8B: Fused HC Down [256, 8192] + HC Inject [4, 8192] 8x16 XMX for M <= 8 (ZERO extra VRAM, kills 80 k_f16_gemm stalls!)
+// Grid 1D = ((N_dim/16) + (W_inj ? 1 : 0)) * P_split
+struct EsimdF16Gemm2D8x16Inj {
+  const fp16* W; const fp16* W_inj; const fp16* X; float* Y; float* Y_inj;
+  int M, K_dim, N_dim, P_split;
+  void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+    int id = it.get_global_id(0);
+    int n_tiles_w = (N_dim + 15) >> 4;
+    int n_tiles   = n_tiles_w + (W_inj ? 1 : 0);
+    int nt  = id % n_tiles;
+    int pid = id / n_tiles;
+    if (pid >= P_split) return;
+    int mrows = M; if (mrows > 8) mrows = 8;
+
+    int k32_tot = K_dim >> 5;
+    int k0_s = ((k32_tot * pid) / P_split) << 5;
+    int k0_e = ((k32_tot * (pid + 1)) / P_split) << 5;
+
+    const bool is_inj = (nt >= n_tiles_w);
+    const uint32_t* W32 = reinterpret_cast<const uint32_t*>(is_inj ? W_inj : W);
+    const unsigned w_bytes_m1 = (unsigned)(K_dim * 2 - 1);
+    const unsigned n_rows_m1  = is_inj ? 3u : (unsigned)(N_dim - 1);
+    const unsigned m_rows_m1  = (unsigned)(M - 1);
+    const int n0 = is_inj ? 0 : (nt * 16);
+
+    simd<float, 8 * 16> acc = 0.0f;
+    for (int k0 = k0_s; k0 < k0_e; k0 += 32) {
+      int kx = k0 >> 1;
+      simd<uint32_t, 128> b0 = exp_esimd::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(W32, w_bytes_m1, n_rows_m1, w_bytes_m1, kx,     n0);
+      simd<uint32_t, 128> b1 = exp_esimd::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(W32, w_bytes_m1, n_rows_m1, w_bytes_m1, kx + 8, n0);
+      simd<fp16, 256> A01 = exp_esimd::lsc_load_2d<fp16, 16, 8, 2, false, false>(X, w_bytes_m1, m_rows_m1, w_bytes_m1, k0, 0);
+      acc = xmx::dpas<8, 8, float, float, fp16, fp16>(acc, b0.template bit_cast_view<fp16>().read(), A01.template select<128, 1>(0).read());
+      acc = xmx::dpas<8, 8, float, float, fp16, fp16>(acc, b1.template bit_cast_view<fp16>().read(), A01.template select<128, 1>(128).read());
+    }
+    if (!is_inj) {
+      float* Ydst = Y + (size_t)pid * (size_t)M * (size_t)N_dim;
+      for (int m = 0; m < mrows; ++m)
+        block_store<float, 16>(Ydst + (size_t)m * N_dim + n0, acc.template select<16, 1>(m * 16));
+    } else {
+      float* Ydst = Y_inj + (size_t)pid * (size_t)M * 4u;
+      for (int m = 0; m < mrows; ++m)
+        block_store<float, 4>(Ydst + (size_t)m * 4u, acc.template select<4, 1>(m * 16));
+    }
+  }
+};
+
+// Climb 8B: High-Occupancy Fused HC Down + HC Inject 16x16 XMX for M = 9..64 (4.25x-8.5x more threads than 32x32, ONLY 16 GRFs acc!)
+// Grid 1D = ((N_dim/16) + (W_inj ? 1 : 0)) * ((M+15)/16) * P_split
+struct EsimdF16Gemm2D16x16Inj {
+  const fp16* W; const fp16* W_inj; const fp16* X; float* Y; float* Y_inj;
+  int M, K_dim, N_dim, P_split;
+  void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+    int id = it.get_global_id(0);
+    int n_tiles_w = (N_dim + 15) >> 4;
+    int n_tiles   = n_tiles_w + (W_inj ? 1 : 0);
+    int m_blks    = (M + 15) >> 4;
+    int nt  = id % n_tiles;
+    int rem = id / n_tiles;
+    int mb  = rem % m_blks;
+    int pid = rem / m_blks;
+    int m0  = mb * 16;
+    if (m0 >= M || pid >= P_split) return;
+    int mrows = M - m0; if (mrows > 16) mrows = 16;
+
+    int k32_tot = K_dim >> 5;
+    int k0_s = ((k32_tot * pid) / P_split) << 5;
+    int k0_e = ((k32_tot * (pid + 1)) / P_split) << 5;
+
+    const bool is_inj = (nt >= n_tiles_w);
+    const uint32_t* W32 = reinterpret_cast<const uint32_t*>(is_inj ? W_inj : W);
+    const unsigned w_bytes_m1 = (unsigned)(K_dim * 2 - 1);
+    const unsigned n_rows_m1  = is_inj ? 3u : (unsigned)(N_dim - 1);
+    const unsigned m_rows_m1  = (unsigned)(M - 1);
+    const int n0 = is_inj ? 0 : (nt * 16);
+
+    simd<float, 16 * 16> acc = 0.0f;
+    for (int k0 = k0_s; k0 < k0_e; k0 += 32) {
+      int kx = k0 >> 1;
+      simd<uint32_t, 128> b0 = exp_esimd::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(W32, w_bytes_m1, n_rows_m1, w_bytes_m1, kx,     n0);
+      simd<uint32_t, 128> b1 = exp_esimd::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(W32, w_bytes_m1, n_rows_m1, w_bytes_m1, kx + 8, n0);
+      simd<fp16, 256> B0 = b0.template bit_cast_view<fp16>().read();
+      simd<fp16, 256> B1 = b1.template bit_cast_view<fp16>().read();
+      {
+        simd<fp16, 256> A01 = exp_esimd::lsc_load_2d<fp16, 16, 8, 2, false, false>(X, w_bytes_m1, m_rows_m1, w_bytes_m1, k0, m0);
+        auto c = acc.template select<128, 1>(0);
+        simd<float, 128> t = xmx::dpas<8, 8, float, float, fp16, fp16>(simd<float, 128>(c), B0, A01.template select<128, 1>(0).read());
+        c = xmx::dpas<8, 8, float, float, fp16, fp16>(t, B1, A01.template select<128, 1>(128).read());
+      }
+      if (mrows > 8) {
+        simd<fp16, 256> A01 = exp_esimd::lsc_load_2d<fp16, 16, 8, 2, false, false>(X, w_bytes_m1, m_rows_m1, w_bytes_m1, k0, m0 + 8);
+        auto c = acc.template select<128, 1>(128);
+        simd<float, 128> t = xmx::dpas<8, 8, float, float, fp16, fp16>(simd<float, 128>(c), B0, A01.template select<128, 1>(0).read());
+        c = xmx::dpas<8, 8, float, float, fp16, fp16>(t, B1, A01.template select<128, 1>(128).read());
+      }
+    }
+    if (!is_inj) {
+      float* Ydst = Y + (size_t)pid * (size_t)M * (size_t)N_dim;
+      for (int m = 0; m < mrows; ++m)
+        block_store<float, 16>(Ydst + (size_t)(m0 + m) * N_dim + n0, acc.template select<16, 1>(m * 16));
+    } else {
+      float* Ydst = Y_inj + (size_t)pid * (size_t)M * 4u;
+      for (int m = 0; m < mrows; ++m)
+        block_store<float, 4>(Ydst + (size_t)(m0 + m) * 4u, acc.template select<4, 1>(m * 16));
+    }
+  }
+};
+
+// Climb 8B: High-Occupancy 4-Stream-Parallel GR Up-Mix 16x16 for M = 9..64 (512..1536 threads, ONLY 16 GRFs acc!)
+// Grid 1D = 512 * ((M+15)/16)
+struct EsimdGrUpMix2D16x16Split {
+  const fp16* hc_up;      // [8192, 256] fp16
+  const fp16* t256_f16;   // [M, 256] fp16
+  const fp16* normed_f16; // [M, 8192] fp16
+  fp16* tmp_4m;           // [4, M, 2048] fp16
+  int M;
+  void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+    int id = it.get_global_id(0);
+    int nt = id & 127;
+    int h  = (id >> 7) & 3;
+    int mb = id >> 9;
+    int m0 = mb * 16;
+    if (m0 >= M) return;
+    int d0 = nt * 16;
+    int mrows = M - m0; if (mrows > 16) mrows = 16;
+
+    const uint32_t* W32 = reinterpret_cast<const uint32_t*>(hc_up);
+    const unsigned k_bytes_m1 = 256u * 2u - 1u;
+    const unsigned n_rows_m1  = 8192u - 1u;
+    const unsigned m_rows_m1  = (unsigned)(M - 1);
+
+    simd<float, 16 * 16> acc = 0.0f;
+    int row_w = h * 2048 + d0;
+    for (int k0 = 0; k0 < 256; k0 += 32) {
+      int kx = k0 >> 1;
+      simd<uint32_t, 128> b0 = exp_esimd::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(W32, k_bytes_m1, n_rows_m1, k_bytes_m1, kx,     row_w);
+      simd<uint32_t, 128> b1 = exp_esimd::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(W32, k_bytes_m1, n_rows_m1, k_bytes_m1, kx + 8, row_w);
+      simd<fp16, 256> B0 = b0.template bit_cast_view<fp16>().read();
+      simd<fp16, 256> B1 = b1.template bit_cast_view<fp16>().read();
+      {
+        simd<fp16, 256> A01 = exp_esimd::lsc_load_2d<fp16, 16, 8, 2, false, false>(t256_f16, k_bytes_m1, m_rows_m1, k_bytes_m1, k0, m0);
+        auto c = acc.template select<128, 1>(0);
+        simd<float, 128> t = xmx::dpas<8, 8, float, float, fp16, fp16>(simd<float, 128>(c), B0, A01.template select<128, 1>(0).read());
+        c = xmx::dpas<8, 8, float, float, fp16, fp16>(t, B1, A01.template select<128, 1>(128).read());
+      }
+      if (mrows > 8) {
+        simd<fp16, 256> A01 = exp_esimd::lsc_load_2d<fp16, 16, 8, 2, false, false>(t256_f16, k_bytes_m1, m_rows_m1, k_bytes_m1, k0, m0 + 8);
+        auto c = acc.template select<128, 1>(128);
+        simd<float, 128> t = xmx::dpas<8, 8, float, float, fp16, fp16>(simd<float, 128>(c), B0, A01.template select<128, 1>(0).read());
+        c = xmx::dpas<8, 8, float, float, fp16, fp16>(t, B1, A01.template select<128, 1>(128).read());
+      }
+    }
+    fp16* dst_h = tmp_4m + (size_t)h * (size_t)M * 2048u;
+    for (int m = 0; m < mrows; ++m) {
+      simd<float, 16> v = acc.template select<16, 1>(m * 16);
+      simd<float, 16> sig = 1.0f / (1.0f + sycl::ext::intel::esimd::exp(-v));
+      simd<float, 16> nf = convert<float>(block_load<fp16, 16>(normed_f16 + (size_t)(m0 + m) * 8192u + (size_t)row_w));
+      block_store<fp16, 16>(dst_h + (size_t)(m0 + m) * 2048u + d0, convert<fp16>(sig * nf));
+    }
+  }
+};
+
 // Climb 4B: 4-Stream-Parallel High-Occupancy GR Up-Mix for M <= 8 (512 threads = 16/DSS, ONLY 8 GRFs acc!)
 // Writes [4, M, 2048] FP16 into L2-hot scratch -> gr_up_sum4 reduces 4 streams x 0.25f in ~2 us!
 // Grid 1D = 512 (128 d-tiles x 4 streams)
@@ -2137,4 +2328,16 @@ REGISTER_K(EsimdGrUpMixQ8_8x16)
 #endif
 #ifdef K_EsimdGrUpMixQ8_32x16
 REGISTER_K(EsimdGrUpMixQ8_32x16)
+#endif
+#ifdef K_EsimdReduceSiluF16Inj
+REGISTER_K(EsimdReduceSiluF16Inj)
+#endif
+#ifdef K_EsimdF16Gemm2D8x16Inj
+REGISTER_K(EsimdF16Gemm2D8x16Inj)
+#endif
+#ifdef K_EsimdF16Gemm2D16x16Inj
+REGISTER_K(EsimdF16Gemm2D16x16Inj)
+#endif
+#ifdef K_EsimdGrUpMix2D16x16Split
+REGISTER_K(EsimdGrUpMix2D16x16Split)
 #endif

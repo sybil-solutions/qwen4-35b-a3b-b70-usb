@@ -739,6 +739,147 @@ __kernel void gdn_rmsnorm_gate_batch(
   vstore4(convert_half4(v * rstd * nw * sg), 0, out_fp16_m + off);
 }
 
+// GDN Output GatedRMSNorm + Fused out_proj.suh Hadamard -> Blocked FP16 [K/16, Mp, 16] (Climb 8B: kills 30 e_had + 30 barriers!)
+// Grid: (32, Mp, 1), local: (32, 1, 1)
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void gdn_rmsnorm_gate_had_blk(
+    __global const float *out_raw_m, __global const float *z_in_m,
+    __global const ushort *norm_w_bf16, __global const half *o_suh,
+    __global half *xh_blk, int M, int Mp)
+{
+  uint lane = get_local_id(0);
+  uint vh   = get_group_id(0);
+  uint m    = get_group_id(1);
+  half4 outh = (half4)(0.0h);
+  if ((int)m < M) {
+    uint obase = vh * 128u + lane * 4u;
+    size_t off = (size_t)m * GDN_V + obase;
+    float4 v = vload4(0, out_raw_m + off);
+    float rstd = rsqrt(sg32_sum(dot(v, v)) * (1.0f / 128.0f) + 1e-6f);
+    float4 nw = (float4)(
+      bf16_to_f32(norm_w_bf16[lane * 4u + 0u]), bf16_to_f32(norm_w_bf16[lane * 4u + 1u]),
+      bf16_to_f32(norm_w_bf16[lane * 4u + 2u]), bf16_to_f32(norm_w_bf16[lane * 4u + 3u]));
+    float4 zv = vload4(0, z_in_m + off);
+    float4 sg = (float4)(1.0f) / ((float4)(1.0f) + exp(-zv));
+    half4 z   = convert_half4(v * rstd * nw * sg);
+    half4 sh  = vload4(0, o_suh + obase);
+    float4 dh = fwht128_sg32(convert_float4(z * sh), lane) * R_SCALE;
+    outh = convert_half4(dh);
+  }
+  uint tk = vh * 8u + (lane >> 2);
+  uint lo = (lane & 3u) * 4u;
+  vstore4(outh, 0, xh_blk + ((size_t)tk * (size_t)Mp + (size_t)m) * 16u + lo);
+}
+
+// Climb 8B: Fused GDN Conv1D + SiLU + Q/K L2-Norm + beta/g Pre-Compute (solo M=1..8, kills 30 k_gdn_prenorm + 30 barriers!)
+// Grid: (65, 1, 1), local: (32, 1, 1)
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void gdn_conv_silu_prenorm_batch(
+    __global const float *qkv_in_m, __global float *conv_state,
+    __global const ushort *conv_w_bf16, __global float *qkv_out_m,
+    __global float *b_m, __global float *a_m,
+    __global const ushort *dt_bias, __global const ushort *a_log, int M)
+{
+  uint lane = get_local_id(0);
+  uint grp  = get_group_id(0);
+  if (grp == 64u) {
+    float dt_b = bf16_to_f32(dt_bias[lane]);
+    float ea   = exp(bf16_to_f32(a_log[lane]));
+    for (int m = 0; m < M; ++m) {
+      size_t idx = (size_t)m * GDN_VH + lane;
+      b_m[idx] = 1.0f / (1.0f + exp(-b_m[idx]));
+      float av = a_m[idx] + dt_b;
+      float sp = (av > 20.0f) ? av : log(1.0f + exp(av));
+      a_m[idx] = exp(-sp * ea);
+    }
+    return;
+  }
+  uint c0 = grp * 128u + lane * 4u;
+  float4 s0 = vload4(0, conv_state + 0u * GDN_QKV + c0);
+  float4 s1 = vload4(0, conv_state + 1u * GDN_QKV + c0);
+  float4 s2 = vload4(0, conv_state + 2u * GDN_QKV + c0);
+  float4 w0, w1, w2, w3;
+  {
+    __global const ushort *wp = conv_w_bf16 + c0 * 4u;
+    w0 = (float4)(bf16_to_f32(wp[0]),  bf16_to_f32(wp[4]),  bf16_to_f32(wp[8]),  bf16_to_f32(wp[12]));
+    w1 = (float4)(bf16_to_f32(wp[1]),  bf16_to_f32(wp[5]),  bf16_to_f32(wp[9]),  bf16_to_f32(wp[13]));
+    w2 = (float4)(bf16_to_f32(wp[2]),  bf16_to_f32(wp[6]),  bf16_to_f32(wp[10]), bf16_to_f32(wp[14]));
+    w3 = (float4)(bf16_to_f32(wp[3]),  bf16_to_f32(wp[7]),  bf16_to_f32(wp[11]), bf16_to_f32(wp[15]));
+  }
+  for (int m = 0; m < M; ++m) {
+    size_t idx = (size_t)m * GDN_QKV + c0;
+    float4 s3 = vload4(0, qkv_in_m + idx);
+    float4 y  = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
+    y = y / ((float4)(1.0f) + exp(-y));
+    if (grp < 32u) {
+      float inv = rsqrt(sg32_sum(dot(y, y)) + 1e-6f);
+      y *= inv;
+    }
+    vstore4(y, 0, qkv_out_m + idx);
+    s0 = s1; s1 = s2; s2 = s3;
+  }
+  vstore4(s0, 0, conv_state + 0u * GDN_QKV + c0);
+  vstore4(s1, 0, conv_state + 1u * GDN_QKV + c0);
+  vstore4(s2, 0, conv_state + 2u * GDN_QKV + c0);
+}
+
+// Climb 8B: Fused Multi-Slot GDN Conv1D + SiLU + Q/K L2-Norm + beta/g Pre-Compute (C slots x B toks/slot)!
+// Grid: (65, C, 1), local: (32, 1, 1)
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void gdn_conv_silu_prenorm_mblk(
+    __global const float *qkv_in_m, __global float *conv_pool,
+    __global const ushort *conv_w_bf16, __global float *qkv_out_m,
+    __global float *b_m, __global float *a_m,
+    __global const ushort *dt_bias, __global const ushort *a_log,
+    __global const int *slot_arr, int B)
+{
+  uint lane = get_local_id(0);
+  uint grp  = get_group_id(0);
+  uint ci   = get_group_id(1);
+  int m0    = (int)ci * B;
+  if (grp == 64u) {
+    float dt_b = bf16_to_f32(dt_bias[lane]);
+    float ea   = exp(bf16_to_f32(a_log[lane]));
+    for (int t = 0; t < B; ++t) {
+      size_t idx = (size_t)(m0 + t) * GDN_VH + lane;
+      b_m[idx] = 1.0f / (1.0f + exp(-b_m[idx]));
+      float av = a_m[idx] + dt_b;
+      float sp = (av > 20.0f) ? av : log(1.0f + exp(av));
+      a_m[idx] = exp(-sp * ea);
+    }
+    return;
+  }
+  int sl = slot_arr[ci];
+  __global float *cs = conv_pool + (size_t)sl * (3ul * GDN_QKV);
+  uint c0 = grp * 128u + lane * 4u;
+  float4 s0 = vload4(0, cs + 0u * GDN_QKV + c0);
+  float4 s1 = vload4(0, cs + 1u * GDN_QKV + c0);
+  float4 s2 = vload4(0, cs + 2u * GDN_QKV + c0);
+  float4 w0, w1, w2, w3;
+  {
+    __global const ushort *wp = conv_w_bf16 + c0 * 4u;
+    w0 = (float4)(bf16_to_f32(wp[0]),  bf16_to_f32(wp[4]),  bf16_to_f32(wp[8]),  bf16_to_f32(wp[12]));
+    w1 = (float4)(bf16_to_f32(wp[1]),  bf16_to_f32(wp[5]),  bf16_to_f32(wp[9]),  bf16_to_f32(wp[13]));
+    w2 = (float4)(bf16_to_f32(wp[2]),  bf16_to_f32(wp[6]),  bf16_to_f32(wp[10]), bf16_to_f32(wp[14]));
+    w3 = (float4)(bf16_to_f32(wp[3]),  bf16_to_f32(wp[7]),  bf16_to_f32(wp[11]), bf16_to_f32(wp[15]));
+  }
+  for (int t = 0; t < B; ++t) {
+    size_t idx = (size_t)(m0 + t) * GDN_QKV + c0;
+    float4 s3 = vload4(0, qkv_in_m + idx);
+    float4 y  = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
+    y = y / ((float4)(1.0f) + exp(-y));
+    if (grp < 32u) {
+      float inv = rsqrt(sg32_sum(dot(y, y)) + 1e-6f);
+      y *= inv;
+    }
+    vstore4(y, 0, qkv_out_m + idx);
+    s0 = s1; s1 = s2; s2 = s3;
+  }
+  vstore4(s0, 0, cs + 0u * GDN_QKV + c0);
+  vstore4(s1, 0, cs + 1u * GDN_QKV + c0);
+  vstore4(s2, 0, cs + 2u * GDN_QKV + c0);
+}
+
 // GDN Zero-Copy Rollback (conv + delta replay from backup for n_keep accepted tokens!)
 __attribute__((intel_reqd_sub_group_size(32)))
 __kernel void gdn_conv_replay_batch(

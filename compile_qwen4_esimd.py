@@ -64,6 +64,10 @@ KERNELS = [
     "EsimdQ8Gemm32x32",
     "EsimdGrUpMixQ8_8x16",
     "EsimdGrUpMixQ8_32x16",
+    "EsimdReduceSiluF16Inj",
+    "EsimdF16Gemm2D8x16Inj",
+    "EsimdF16Gemm2D16x16Inj",
+    "EsimdGrUpMix2D16x16Split",
 ]
 
 def main():

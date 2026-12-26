@@ -1263,7 +1263,7 @@ int b70_batch_dispatch(B70Ctx *c, const B70Kernel *k,
                        const uint64_t *args, int n_args, int need_flush_after)
 {
   (void)n_args;
-  if (c->bb_len + 128u >= BB_MAX_DW || c->ind_len + 1024u >= IND_MAX_B) {
+  if (c->bb_len + 128u >= BB_MAX_DW || c->ind_len + 4096u >= IND_MAX_B) {
     fprintf(stderr, "b70_native: FATAL batch buffer overflow (bb_len=%u/%u ind_len=%u/%u kernel=%s)\n",
             c->bb_len, (unsigned)BB_MAX_DW, c->ind_len, (unsigned)IND_MAX_B, k->name);
     abort();

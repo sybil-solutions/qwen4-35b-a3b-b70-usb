@@ -454,9 +454,13 @@ class EngineServer:
         return [int(out[i]) for i in range(k_want)]
 
     def _mblk_B_for_C(self, C: int) -> int:
+        if C <= 1:
+            return 8
+        if C == 2:
+            return min(8, max(2, int(os.environ.get("QW4_B_C2", "8"))))
         if C <= 4:
-            return min(8, max(2, int(os.environ.get("QW4_B_C4", "8"))))
-        return min(48 // C, max(2, int(os.environ.get("QW4_B_C8", "6"))))
+            return min(8, max(2, int(os.environ.get("QW4_B_C4", "4"))))
+        return min(48 // C, max(2, int(os.environ.get("QW4_B_C8", "4"))))
 
     def _run_multi(self, reqs: List[GenRequest]):
         """Concurrent C=1..8 continuous batching with per-slot Q8_0 KV partitions + Climb 8A Multi-Slot DFlash2!"""

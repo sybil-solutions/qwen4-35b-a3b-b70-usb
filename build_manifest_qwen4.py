@@ -110,6 +110,7 @@ CL_KERNELS = [
     "ple_gate_norm_batch", "ple_dilated_conv_add_batch", "ple_conv_replay_only", "ple_dilated_conv_add_multi",
     "gdn_conv_silu_batch", "gdn_conv_silu_pf", "gdn_conv_state_save", "gdn_pre_norm_ab_pf",
     "gdn_delta_norm_batch_fast", "gdn_rmsnorm_gate_batch",
+    "gdn_rmsnorm_gate_had_blk", "gdn_conv_silu_prenorm_batch", "gdn_conv_silu_prenorm_mblk",
     "gdn_conv_replay_batch", "gdn_delta_replay_batch",
     "gdn_conv_silu_multi", "gdn_delta_norm_multi",
     "qsa_norm_rope_kv_q8_batch", "qsa_kv_only_q8_batch",
@@ -156,6 +157,7 @@ ESIMD_KERNELS = [
     "EsimdGdnDeltaPrefill4Fast", "EsimdGdnDeltaMblk4Fast", "EsimdGdnDeltaReplay4Fast", "EsimdGdnDeltaReplayMblk4Fast",
     "EsimdIdxScoreDpas8x16H4F16", "EsimdQsaAttnGqa8Dpas",
     "EsimdQ8Gemm8x16", "EsimdQ8Gemm32x32", "EsimdGrUpMixQ8_8x16", "EsimdGrUpMixQ8_32x16",
+    "EsimdReduceSiluF16Inj", "EsimdF16Gemm2D8x16Inj", "EsimdF16Gemm2D16x16Inj", "EsimdGrUpMix2D16x16Split",
 ]
 
 def main():
