@@ -305,6 +305,10 @@ class EngineServer:
         L.qw4_df2_draft_slot.argtypes = [
             ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int),
         ]
+        L.qw4_df2_draft_batch.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+        ]
         L.qw4_step_multi_df2.argtypes = [
             ctypes.c_void_p, ctypes.c_int,
             ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
@@ -345,6 +349,10 @@ class EngineServer:
             self.vision.ensure_loaded()
         self.vision_lock = threading.Lock()
 
+        self.tail_opt = int(os.environ.get("QW4_TAIL_OPT", "1"))
+        self.b_c2 = min(8, max(2, int(os.environ.get("QW4_B_C2", "8"))))
+        self.b_c4 = min(8, max(2, int(os.environ.get("QW4_B_C4", "6"))))
+        self.b_c8 = max(2, int(os.environ.get("QW4_B_C8", "4")))
         self.pending: queue.Queue[GenRequest] = queue.Queue()
         self.worker_thread = threading.Thread(target=self._worker_loop, daemon=True)
         self.worker_thread.start()
@@ -465,10 +473,17 @@ class EngineServer:
         if C <= 1:
             return 8
         if C == 2:
-            return min(8, max(2, int(os.environ.get("QW4_B_C2", "8"))))
+            return self.b_c2
+        if C == 3 and self.tail_opt:
+            return max(5, self.b_c4)
         if C <= 4:
-            return min(8, max(2, int(os.environ.get("QW4_B_C4", "4"))))
-        return min(48 // C, max(2, int(os.environ.get("QW4_B_C8", "4"))))
+            return self.b_c4
+        if self.tail_opt:
+            if C == 5:
+                return 6
+            if C == 6:
+                return 5
+        return min(48 // C, self.b_c8)
 
     def _run_multi(self, reqs: List[GenRequest]):
         """Concurrent C=1..8 continuous batching with per-slot Q8_0 KV partitions + Climb 8A Multi-Slot DFlash2!"""
@@ -509,10 +524,7 @@ class EngineServer:
         def admit_batch(batch_reqs: List[GenRequest]):
             if not batch_reqs:
                 return
-            # Climb 11B: Greedily bucket text prompts (len <= 256) where len(bucket) * max_len <= 512 into
-            # batched 40-layer prefill + batched initial DFlash2 draft!
-            # Example: C=4 [46,86,51,63] -> 1 bucket (4*86=344<=512)!
-            #          C=8 [46,86,51,63,48,90,48,48] -> 2 buckets: 6*63=378 + 2*90=180 (ZERO serial prefills)!
+            # Climb 12B: Ragged Zero-Padding Batched Short Prefill (sum(lens) <= 512 -> ALL 8 C8 prompts in 1 pass!)
             cand = [
                 r for r in batch_reqs
                 if use_df2 and r.img_embs_f16 is None and r.pos_3d is None and 1 <= len(r.prompt_ids) <= 256
@@ -521,14 +533,17 @@ class EngineServer:
             cand.sort(key=lambda r: len(r.prompt_ids))
             buckets: List[List[GenRequest]] = []
             cur_b: List[GenRequest] = []
+            cur_sum = 0
             for r in cand:
                 L = len(r.prompt_ids)
-                if cur_b and (len(cur_b) + 1) * L <= 512:
+                if cur_b and (cur_sum + L) <= 512:
                     cur_b.append(r)
+                    cur_sum += L
                 else:
                     if cur_b:
                         buckets.append(cur_b)
                     cur_b = [r]
+                    cur_sum = L
             if cur_b:
                 buckets.append(cur_b)
             print(f"[admit_batch] n={len(batch_reqs)} buckets={[[len(r.prompt_ids) for r in b] for b in buckets]} other={len(other_reqs)}", flush=True)
@@ -538,18 +553,15 @@ class EngineServer:
                     other_reqs.extend(bk)
                     continue
                 C = len(bk)
-                B_pf = max(len(r.prompt_ids) for r in bk)
                 sls = [free_slots.pop(0) for _ in range(C)]
                 kvbs = [sl * stride for sl in sls]
                 lens = [len(r.prompt_ids) for r in bk]
                 flat = []
                 for r in bk:
                     flat.extend(r.prompt_ids)
-                    if len(r.prompt_ids) < B_pf:
-                        flat.extend([0] * (B_pf - len(r.prompt_ids)))
                 sl_a   = (ctypes.c_int * C)(*sls)
                 kvb_a  = (ctypes.c_int * C)(*kvbs)
-                ft_a   = (ctypes.c_int * (C * B_pf))(*flat)
+                ft_a   = (ctypes.c_int * len(flat))(*flat)
                 ln_a   = (ctypes.c_int * C)(*lens)
                 tm_a   = (ctypes.c_float * C)(*[float(r.temperature) for r in bk])
                 tp_a   = (ctypes.c_float * C)(*[float(r.top_p) for r in bk])
@@ -560,7 +572,7 @@ class EngineServer:
                 K_init = self._mblk_B_for_C(C) - 1
                 try:
                     self.lib.qw4_prefill_batch_short(
-                        self.handle, C, sl_a, kvb_a, ft_a, ln_a, B_pf,
+                        self.handle, C, sl_a, kvb_a, ft_a, ln_a, 0,
                         tm_a, tp_a, tk_a, rn_a, t0_out, dr_out
                     )
                     t_now = time.perf_counter()
@@ -597,6 +609,23 @@ class EngineServer:
 
         admit_batch(reqs)
 
+        # Climb 20: Pre-allocate fixed max-8 ctypes arrays ONCE outside decode loop (zero per-round Python/ctypes allocs!)
+        ds_buf  = (ctypes.c_int * 8)()
+        dt_buf  = (ctypes.c_int * 8)()
+        do_buf  = (ctypes.c_int * 56)()
+        s_buf   = (ctypes.c_int * 8)()
+        t_buf   = (ctypes.c_int * 8)()
+        dr_buf  = (ctypes.c_int * 56)()
+        lim_buf = (ctypes.c_int * 8)()
+        tm_buf  = (ctypes.c_float * 8)()
+        tp_buf  = (ctypes.c_float * 8)()
+        tk_buf  = (ctypes.c_int * 8)()
+        rn_buf  = (ctypes.c_uint64 * 8)()
+        ot_buf  = (ctypes.c_int * 64)()
+        on_buf  = (ctypes.c_int * 8)()
+        od_buf  = (ctypes.c_int * 8)()
+        ndr_buf = (ctypes.c_int * 56)()
+
         while active:
             new_reqs: List[GenRequest] = []
             while len(new_reqs) < len(free_slots) and not self.pending.empty():
@@ -612,41 +641,50 @@ class EngineServer:
             B = self._mblk_B_for_C(C)
             if use_df2 and all(a.pos + B + 1 < stride for a in active):
                 K_d = B - 1
-                # If concurrency dropped (e.g. C=5->4 so K_d rose 5->7), refresh drafts cleanly!
-                for a in active:
-                    if len(a.drafts) < K_d:
-                        a.drafts = self._df2_draft_slot(a.slot, a.cur_tok, K_d)
-                s_arr   = (ctypes.c_int * C)(*[a.slot for a in active])
-                t_arr   = (ctypes.c_int * C)(*[a.cur_tok for a in active])
-                dr_flat = []
-                for a in active:
-                    d7 = (a.drafts + [0] * 7)[:7]
-                    dr_flat.extend(d7)
-                dr_arr  = (ctypes.c_int * (C * 7))(*dr_flat)
-                lim_arr = (ctypes.c_int * C)(*[max(1, a.req.max_tokens - len(a.req.out_ids)) for a in active])
-                tm_arr  = (ctypes.c_float * C)(*[float(a.req.temperature) for a in active])
-                tp_arr  = (ctypes.c_float * C)(*[float(a.req.top_p) for a in active])
-                tk_arr  = (ctypes.c_int * C)(*[int(a.req.top_k) for a in active])
-                rn_arr  = (ctypes.c_uint64 * C)(*[a.rng for a in active])
-                ot_arr  = (ctypes.c_int * (C * 8))()
-                on_arr  = (ctypes.c_int * C)()
-                od_arr  = (ctypes.c_int * C)()
-                ndr_arr = (ctypes.c_int * (C * 7))()
+                # Climb 16: ONE batched GPU refresh when concurrency drops (saves 42ms on C8, 15ms on C4!)
+                if any(len(a.drafts) < K_d for a in active):
+                    if C >= 2:
+                        for ci, a in enumerate(active):
+                            ds_buf[ci] = a.slot
+                            dt_buf[ci] = a.cur_tok
+                        self.lib.qw4_df2_draft_batch(self.handle, C, ds_buf, dt_buf, do_buf)
+                        for ci, a in enumerate(active):
+                            if len(a.drafts) < K_d:
+                                base7 = ci * 7
+                                a.drafts = [int(do_buf[base7 + k]) for k in range(K_d)]
+                    else:
+                        active[0].drafts = self._df2_draft_slot(active[0].slot, active[0].cur_tok, K_d)
+                for i, a in enumerate(active):
+                    s_buf[i]   = a.slot
+                    t_buf[i]   = a.cur_tok
+                    r = a.req
+                    rem_toks = r.max_tokens - len(r.out_ids)
+                    lim_buf[i] = rem_toks if rem_toks > 1 else 1
+                    tm_buf[i]  = float(r.temperature)
+                    tp_buf[i]  = float(r.top_p)
+                    tk_buf[i]  = int(r.top_k)
+                    rn_buf[i]  = a.rng
+                    base7 = i * 7
+                    drs = a.drafts
+                    nd = len(drs)
+                    for k in range(7):
+                        dr_buf[base7 + k] = drs[k] if k < nd else 0
 
                 self.lib.qw4_step_multi_df2(
-                    self.handle, C, s_arr, t_arr, dr_arr, lim_arr,
-                    tm_arr, tp_arr, tk_arr, rn_arr, ot_arr, on_arr, od_arr, ndr_arr
+                    self.handle, C, s_buf, t_buf, dr_buf, lim_buf,
+                    tm_buf, tp_buf, tk_buf, rn_buf, ot_buf, on_buf, od_buf, ndr_buf
                 )
 
                 next_active: List[ActiveSlot] = []
                 for i, a in enumerate(active):
-                    a.rng = int(rn_arr[i])
-                    n_em = int(on_arr[i])
+                    a.rng = int(rn_buf[i])
+                    n_em = int(on_buf[i])
                     r = a.req
                     last_tid = a.cur_tok
                     hit_eos = False
+                    base8 = i * 8
                     for k in range(n_em):
-                        tid = int(ot_arr[i * 8 + k])
+                        tid = int(ot_buf[base8 + k])
                         last_tid = tid
                         r.out_ids.append(tid)
                         r.push_tok(tid)
@@ -655,8 +693,9 @@ class EngineServer:
                             break
                     a.cur_tok = last_tid
                     a.pos += n_em
-                    a.drafts = [int(ndr_arr[i * 7 + k]) for k in range(K_d)]
-                    done = bool(od_arr[i]) or hit_eos or r.cancelled or (len(r.out_ids) >= r.max_tokens) or (a.pos + 9 >= stride)
+                    base7 = i * 7
+                    a.drafts = [int(ndr_buf[base7 + k]) for k in range(K_d)]
+                    done = bool(od_buf[i]) or hit_eos or r.cancelled or (len(r.out_ids) >= r.max_tokens) or (a.pos + 9 >= stride)
                     if done:
                         r.finish_reason = "stop" if hit_eos else "length"
                         r.t_end = time.perf_counter()

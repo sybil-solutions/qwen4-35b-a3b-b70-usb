@@ -49,7 +49,10 @@ ocloc compile -file /work/b70_qwen4_kernels.cl -device bmg -output /work/b70_qwe
             continue
         n_k += 1
         g  = int(m.group(1)) if (m := re.search(r"grf_count:\s*(\d+)", blk)) else -1
-        sp = int(m.group(1)) if (m := re.search(r"spill_mem_size:\s*(\d+)", blk)) else 0
+        sp = max(
+            int(m.group(1)) if (m := re.search(r"spill_mem_size:\s*(\d+)", blk)) else 0,
+            int(m.group(1)) if (m := re.search(r"spill_size:\s*(\d+)", blk)) else 0,
+        )
         sc = int(m.group(1)) if (m := re.search(r"scratch_mem_size:\s*(\d+)", blk)) else 0
         sl = int(m.group(1)) if (m := re.search(r"slm_size:\s*(\d+)", blk)) else 0
         pr = int(m.group(1)) if (m := re.search(r"private_size:\s*(\d+)", blk)) else 0

@@ -130,7 +130,7 @@ CL_KERNELS = [
     "df2_capture_tap", "df2_prepare_block_ids", "df2_f16_reduce",
     "df2_rmsnorm_f16", "df2_rmsnorm_compact_mblk", "df2_grouped_conv_f16", "df2_qk_norm_rope_kv",
     "df2_swa_attn_split", "df2_swa_attn_combine", "df2_swiglu_f16",
-    "gr_up_sum4", "gr_up_sum4_f32", "router_topk8_par", "router_pack_groups",
+    "gr_up_sum4", "gr_up_sum4_f32", "router_topk8_par", "router_pack_cnt", "router_pack_groups",
     "copy_slots_u4",
     "ple_dilated_conv_add_mblk", "ple_conv_replay_mblk",
     "gdn_conv_silu_mblk", "gdn_delta_norm_mblk",
@@ -140,6 +140,17 @@ CL_KERNELS = [
     "ple_dilated_conv_add_mblk_wr", "gdn_conv_silu_prenorm_mblk_wr", "gather_last_streams_mblk",
     "df2_rmsnorm_f16_i8", "df2_rmsnorm_compact_mblk_i8", "df2_grouped_conv_i8",
     "df2_swa_attn_combine_i8", "df2_swiglu_i8", "gr_red_silu_i8_inj", "lm_red_topk32_stage1",
+    "moe_k4_had_gu_grp_dual", "gr_red_silu_f16_inj", "df2_conv_res_rmsnorm_i8", "qsa_split_combine_had",
+    "df2_conv_res_rmsnorm_f16", "router_red_topk8_par",
+    "vnni_fwht_k_pass", "vnni_fwht_n_pass", "shared_swiglu_i8", "gdn_rmsnorm_gate_i8",
+    "quant_f16_to_q8g128_vnni", "shared_swiglu_f16", "router_pack_1wg",
+    "quant_f16_to_i8_g128_w", "quant_f16_to_i8_g128_x", "gdn_rmsnorm_gate_i8_g128",
+    "qsa_split_combine_i8_g128", "shared_swiglu_i8_g128", "lm_red_topk32_stage1_f16",
+    "quant_f16_to_q4_g128_w", "df2_rmsnorm_f16_i8_p", "df2_grouped_conv_i8_p",
+    "df2_qk_norm_rope_kv_mblk_p", "df2_conv_res_rmsnorm_i8_p", "df2_finish_conv_res_p", "topk32_stage1_f16",
+    "quant_f16_to_q4_g32_w", "quant_f16_to_i8_g32_x", "df2_rmsnorm_f16_p",
+    "df2_grouped_conv_f16_prep_p", "df2_conv_res_rmsnorm_f16_p",
+    "gdn_rmsnorm_gate_f16_am", "qsa_split_combine_am", "quant_f16_to_i8_from_am", "quant_f16_to_i8_g128_xt",
 ]
 
 ESIMD_KERNELS = [
@@ -170,6 +181,18 @@ ESIMD_KERNELS = [
     "EsimdGdnDeltaMblk4FastBf16Wr", "EsimdReduceSiluI8Inj",
     "EsimdInt82DGemm8x16Inj", "EsimdInt82DGemm16x16Inj", "EsimdInt82DGemm32x16Inj", "EsimdGrUpMixInt82D8x16Batched",
     "EsimdInt82DGemm8x16", "EsimdInt82DGemm16x16", "EsimdInt82DGemm32x16",
+    "EsimdHadInDual", "EsimdDpasK8MB16", "EsimdDpasK8MB32NT2", "EsimdDpasK5MB32NT2", "EsimdGrUpMixInt82D32x16Batched",
+    "EsimdInt82DG128Gemm8x16", "EsimdInt82DG128Gemm16x16", "EsimdInt82DG128Gemm32x16", "EsimdInt82DG128Gemm16x32",
+    "EsimdInt82DGemm16x32", "EsimdDpasK5MB16F16", "EsimdDpasK5MB32NT2F16",
+    "EsimdDequantK5Vnni", "EsimdGrUpMixInt82D16x16Batched",
+    "EsimdLmHeadI8G128Topk8x16", "EsimdLmHeadI8G128Topk16x16", "EsimdLmHeadI8G128Topk32x16",
+    "EsimdLmHeadQ4G128Topk8x16", "EsimdLmHeadQ4G128Topk16x16", "EsimdLmHeadQ4G128Topk32x16",
+    "EsimdInt82DG128Gemm8x16F16", "EsimdInt82DG128Gemm16x16F16", "EsimdInt82DG128Gemm32x16F16",
+    "EsimdQ4G128Gemm8x16F16", "EsimdQ4G128Gemm16x16F16", "EsimdQ4G128Gemm32x16F16",
+    "EsimdGrUpMix2D16x16Batched", "EsimdGrUpMixQ8G128_16x16Batched",
+    "EsimdQ4G32Gemm8x32F16", "EsimdQ4G32Gemm16x32F16", "EsimdQ4G32Gemm32x32F16",
+    "EsimdInt82DGemm32x32",
+    "EsimdQ4G128Gemm8x32F16", "EsimdQ4G128Gemm16x32F16", "EsimdQ4G128Gemm32x32F16",
 ]
 
 def main():
