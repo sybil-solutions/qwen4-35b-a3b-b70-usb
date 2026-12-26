@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.dylib
+*.so
+*.o
+qwen4_manifest.bin
+.venv/
+.DS_Store
+*.log
+*.pid
+ref_exl3/
+bench_*.json

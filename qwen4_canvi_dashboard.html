@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Qwen4-35B-A3B Single B70 Speed Climb</title>
+<link rel="stylesheet" href="/_/kit.css" />
+<style>
+  .wrap { max-width: 1180px; margin: 0 auto; padding: 20px 18px 44px; }
+  header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 10px; border-bottom: 1px solid var(--line, #2a2a2e); padding-bottom: 14px; margin-bottom: 20px; }
+  header h1 { margin: 0; font-size: 22px; }
+  .pill { font-size: 12px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line, #2a2a2e); color: #34d399; font-weight: 600; }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin-bottom: 20px; }
+  .kpi { background: var(--surface, #1b1b1f); border: 1px solid var(--line, #2a2a2e); border-radius: 10px; padding: 14px 16px; }
+  .kpi .lbl { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted, #9ca3af); }
+  .kpi .val { font-size: 26px; font-weight: 700; margin: 4px 0 2px; font-variant-numeric: tabular-nums; }
+  .kpi .sub { font-size: 12px; color: #34d399; }
+  .charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; margin-bottom: 20px; }
+  .card { background: var(--surface, #1b1b1f); border: 1px solid var(--line, #2a2a2e); border-radius: 10px; padding: 16px 18px; }
+  .card h2 { margin: 0 0 10px; font-size: 15px; display: flex; justify-content: space-between; gap: 8px; }
+  .card h2 span { font-size: 12px; font-weight: 400; color: var(--muted, #9ca3af); }
+  .arch { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin-top: 8px; }
+  .tier { border: 1px solid var(--line, #2a2a2e); border-radius: 8px; padding: 12px; }
+  .tier h3 { margin: 0 0 4px; font-size: 13px; }
+  .tier p { margin: 0; font-size: 12px; color: var(--muted, #9ca3af); }
+  .tbl-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+  th, td { padding: 8px 10px; border-bottom: 1px solid var(--line, #2a2a2e); text-align: right; white-space: nowrap; }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: var(--muted, #9ca3af); font-size: 11px; text-transform: uppercase; }
+  .win { color: #34d399; font-weight: 700; }
+  .bar-row { display: grid; grid-template-columns: 165px 1fr 86px; align-items: center; gap: 10px; margin: 7px 0; font-size: 12px; }
+  .bar-bg { height: 14px; background: rgba(128,128,128,0.18); border-radius: 4px; overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 4px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Qwen4-35B-A3B (4.17bpw EXL3) — Single Intel Arc Pro B70 + Mac mini M4</h1>
+      <div style="color:var(--muted,#9ca3af);font-size:13px;margin-top:4px;">100% 4-bit weights on single B70 (32 GB USB4) · Engram on Mac mini (4 GiB RAM + NVMe) · Multi-Slot DFlash2 Spec · MLX Vision + 3D MRoPE · Full 1M Q8_0 KV</div>
+    </div>
+    <span class="pill">Climb 5B · 122 Zero-Spill Xe2 Kernels · 0.00 MiB Swap</span>
+  </header>
+
+  <section class="kpis">
+    <div class="kpi"><div class="lbl">C1 Python Code (DFlash2)</div><div class="val">140.7 tok/s</div><div class="sub">141.8 eng (AL=5.57) · Math 117.8 · C++ 92.3</div></div>
+    <div class="kpi"><div class="lbl">C4 / C2 Multi-Slot DFlash2</div><div class="val">176.7 / 124.2</div><div class="sub">159.1 / 115.4 wall · +51% C2, +28% C4!</div></div>
+    <div class="kpi"><div class="lbl">Prefill (8K / 32K / 256K)</div><div class="val">1,909 tok/s</div><div class="sub">8K 1,855 (4.89× S1) · 256K 1,623 · ALL PASS</div></div>
+    <div class="kpi"><div class="lbl">Maxed 8-Bit (Q8_0) KV</div><div class="val">1,048,576 tok</div><div class="sub">31.07 / 31.75 GiB · 271K needle PASS · 0 swap</div></div>
+  </section>
+
+  <section class="charts">
+    <div class="card">
+      <h2>Climb 5B Decode &amp; Concurrency <span>Single B70 over USB4</span></h2>
+      <div class="bar-row"><span>C4 Engine (MS-DF2 B=2)</span><div class="bar-bg"><div class="bar-fill" style="width:98%;background:#a78bfa"></div></div><span class="win">176.7 t/s</span></div>
+      <div class="bar-row"><span>C1 Python Code (AL=5.57)</span><div class="bar-bg"><div class="bar-fill" style="width:79%;background:#38bdf8"></div></div><span class="win">140.7 t/s</span></div>
+      <div class="bar-row"><span>C2 Engine (MS-DF2 B=4)</span><div class="bar-bg"><div class="bar-fill" style="width:70%;background:#f472b6"></div></div><span class="win">124.2 t/s</span></div>
+      <div class="bar-row"><span>C1 Math + Think (AL=4.63)</span><div class="bar-bg"><div class="bar-fill" style="width:66%;background:#22c55e"></div></div><span class="win">117.8 t/s</span></div>
+      <div class="bar-row"><span>32K Needle Decode</span><div class="bar-bg"><div class="bar-fill" style="width:58%;background:#34d399"></div></div><span class="win">102.9 t/s</span></div>
+      <div class="bar-row"><span>C1 C++17 Ringbuf (AL=3.66)</span><div class="bar-bg"><div class="bar-fill" style="width:52%;background:#f59e0b"></div></div><span>92.3 t/s</span></div>
+      <div class="bar-row"><span>128K / 256K Needle Dec</span><div class="bar-bg"><div class="bar-fill" style="width:43%;background:#60a5fa"></div></div><span>76.7 / 65.4</span></div>
+      <div class="bar-row"><span>C1 Warm Prose (100% RAM)</span><div class="bar-bg"><div class="bar-fill" style="width:41%;background:#94a3b8"></div></div><span>73.2 t/s</span></div>
+    </div>
+
+    <div class="card">
+      <h2>Prefill Climb &amp; Long-Context Needle Ladder <span>tok/s (all PASS)</span></h2>
+      <div class="bar-row"><span>Climb 4B — 32K Prefill</span><div class="bar-bg"><div class="bar-fill" style="width:98%;background:#38bdf8"></div></div><span class="win">1,968.5</span></div>
+      <div class="bar-row"><span>Climb 5B — 32K Prefill</span><div class="bar-bg"><div class="bar-fill" style="width:95%;background:#22c55e"></div></div><span class="win">1,909.3</span></div>
+      <div class="bar-row"><span>Climb 5B — 8K Prefill</span><div class="bar-bg"><div class="bar-fill" style="width:92%;background:#34d399"></div></div><span class="win">1,854.6</span></div>
+      <div class="bar-row"><span>Climb 5B — 128K (135.7K)</span><div class="bar-bg"><div class="bar-fill" style="width:89%;background:#a78bfa"></div></div><span class="win">1,782.6</span></div>
+      <div class="bar-row"><span>Climb 5B — 256K (271.5K)</span><div class="bar-bg"><div class="bar-fill" style="width:81%;background:#c084fc"></div></div><span class="win">1,622.5</span></div>
+      <div class="bar-row"><span>Climb 2B — 32K Prefill</span><div class="bar-bg"><div class="bar-fill" style="width:54%;background:#64748b"></div></div><span>1,089.6</span></div>
+      <div class="bar-row"><span>Sprint 1 — 32K Prefill</span><div class="bar-bg"><div class="bar-fill" style="width:20%;background:#475569"></div></div><span>404.3</span></div>
+    </div>
+  </section>
+
+  <section class="card" style="margin-bottom:18px;">
+    <h2>Three-Tier Memory &amp; Compute Split <span>All 5 Mandatory Features Active</span></h2>
+    <div class="arch">
+      <div class="tier"><h3>1. Intel Arc Pro B70 (31.07 / 31.75 GiB)</h3><p>100% 4-bit core weights + dense + all 10,240 experts + DFlash2 5-layer SWA-2048 drafter (4-slot ring KV + 4-slot GDN/PLE rollback) + full 1,048,576-tok Q8_0 KV cache + 122 zero-spill Xe2 kernels.</p></div>
+      <div class="tier"><h3>2. Mac mini M4 RAM (4 GiB Cache + 242 MiB)</h3><p>4-way set-associative Engram row cache (31.58M rows, 0.11 ms warm!), double-buffered 4 MiB async GCD prefill, DFlash2 rank-256 selector codebooks, compiled Apple M4 MLX 27-layer ViT (299 ms TTFT, 1.17s total), 0.00 MiB swap.</p></div>
+      <div class="tier"><h3>3. Apple Fabric NVMe (19.37 GiB Engram)</h3><p>128-shard K=8 mul1 ngram_embedding table read via 8-thread parallel F_NOCACHE pread on RAM misses — overlapped 100% behind B70 compute during prefill.</p></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Complete Verified Climb Ledger <span>All runs verified on live B70 + Mac mini M4 hardware</span></h2>
+    <div class="tbl-wrap">
+      <table>
+        <thead>
+          <tr><th>Climb</th><th>Spec Mode</th><th>C1 Prose</th><th>C1 Code / Math</th><th>8K Pf</th><th>32K Pf</th><th>32K Dec</th><th>C2 Eng</th><th>C4 Eng</th><th>Vision TTFT</th><th>Swap Δ</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Sprint 1</td><td>MTP K=4</td><td>63.92</td><td>—</td><td>378.9</td><td>404.3</td><td>37.87</td><td>69.31</td><td>115.56</td><td>721 ms</td><td>0.00 MiB</td></tr>
+          <tr><td>Climb 2A</td><td>MTP K=4</td><td>70.65w</td><td>—</td><td>524.8</td><td>573.7</td><td>37.42</td><td>73.47</td><td>138.60</td><td>461 ms</td><td>0.00 MiB</td></tr>
+          <tr><td>Climb 2B</td><td>MTP K=4</td><td>70.27w</td><td>—</td><td>866.0</td><td>1,089.6</td><td>69.55</td><td>80.49</td><td>140.47</td><td>422 ms</td><td>0.00 MiB</td></tr>
+          <tr><td>Climb 3</td><td>DFlash2 K=7</td><td>67.79</td><td>151.9*</td><td>847.5</td><td>1,072.6</td><td>100.16</td><td>80.63</td><td>140.30</td><td>430 ms</td><td>0.00 MiB</td></tr>
+          <tr><td>Climb 4A</td><td>DFlash2 K=7</td><td>72.05w</td><td>122.1 / 126.9</td><td>899.7</td><td>1,160.9</td><td>100.57</td><td>80.80</td><td>140.69</td><td>390 ms</td><td>0.00 MiB</td></tr>
+          <tr><td>Climb 4B</td><td>DFlash2 K=7</td><td class="win">78.29w</td><td>129.7 / 102.7</td><td>1,273.5</td><td class="win">1,968.5</td><td>102.11</td><td>79.73</td><td>138.14</td><td class="win">294 ms</td><td>0.00 MiB</td></tr>
+          <tr><td><b>Climb 5B</b></td><td><b>Multi-Slot DF2</b></td><td>73.23w</td><td class="win">140.7 / 117.8</td><td class="win">1,854.6</td><td>1,909.3</td><td class="win">102.92</td><td class="win">124.22</td><td class="win">176.72</td><td>299 ms</td><td class="win">0.00 MiB</td></tr>
+          <tr><td><b>Long-Ctx</b></td><td><b>Q8_0 Sparse</b></td><td colspan="9" style="text-align:left;color:#34d399;"><b>128K (135,711t):</b> 1,782.6 tok/s pf · 76.74 tok/s dec · PASS &nbsp;|&nbsp; <b>256K (271,489t):</b> 1,622.5 tok/s pf · 65.39 tok/s dec · PASS &nbsp;|&nbsp; <b>Capacity:</b> 1,048,576 tok (1M)</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+</div>
+</body>
+</html>
