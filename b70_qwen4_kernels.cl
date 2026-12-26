@@ -512,7 +512,7 @@ __attribute__((intel_reqd_sub_group_size(32)))
 __kernel void ple_dilated_conv_add_batch(
     __global const float *gated_m, __global const float *normed_c_m,
     __global float *conv_state, __global const half *conv_w,
-    __global float *streams_m, int M)
+    __global float *streams_m, int M, int write_cs)
 {
   uint c = get_global_id(0);
   if (c >= HC_DIM) return;
@@ -528,9 +528,11 @@ __kernel void ple_dilated_conv_add_batch(
     streams_m[idx] += gated_m[idx] + y / (1.0f + exp(-y));
     s0 = s1; s1 = s2; s2 = s3; s3 = s4; s4 = s5; s5 = s6; s6 = s7; s7 = s8; s8 = x3;
   }
-  conv_state[0u * HC_DIM + c] = s0; conv_state[1u * HC_DIM + c] = s1; conv_state[2u * HC_DIM + c] = s2;
-  conv_state[3u * HC_DIM + c] = s3; conv_state[4u * HC_DIM + c] = s4; conv_state[5u * HC_DIM + c] = s5;
-  conv_state[6u * HC_DIM + c] = s6; conv_state[7u * HC_DIM + c] = s7; conv_state[8u * HC_DIM + c] = s8;
+  if (write_cs) {
+    conv_state[0u * HC_DIM + c] = s0; conv_state[1u * HC_DIM + c] = s1; conv_state[2u * HC_DIM + c] = s2;
+    conv_state[3u * HC_DIM + c] = s3; conv_state[4u * HC_DIM + c] = s4; conv_state[5u * HC_DIM + c] = s5;
+    conv_state[6u * HC_DIM + c] = s6; conv_state[7u * HC_DIM + c] = s7; conv_state[8u * HC_DIM + c] = s8;
+  }
 }
 
 // PLE state rollback replay from saved conv_state_bak + normed_c_m[0..n_keep-1]
@@ -778,7 +780,7 @@ __kernel void gdn_conv_silu_prenorm_batch(
     __global const float *qkv_in_m, __global float *conv_state,
     __global const ushort *conv_w_bf16, __global float *qkv_out_m,
     __global float *b_m, __global float *a_m,
-    __global const ushort *dt_bias, __global const ushort *a_log, int M)
+    __global const ushort *dt_bias, __global const ushort *a_log, int M, int write_cs)
 {
   uint lane = get_local_id(0);
   uint grp  = get_group_id(0);
@@ -818,12 +820,14 @@ __kernel void gdn_conv_silu_prenorm_batch(
     vstore4(y, 0, qkv_out_m + idx);
     s0 = s1; s1 = s2; s2 = s3;
   }
-  vstore4(s0, 0, conv_state + 0u * GDN_QKV + c0);
-  vstore4(s1, 0, conv_state + 1u * GDN_QKV + c0);
-  vstore4(s2, 0, conv_state + 2u * GDN_QKV + c0);
+  if (write_cs) {
+    vstore4(s0, 0, conv_state + 0u * GDN_QKV + c0);
+    vstore4(s1, 0, conv_state + 1u * GDN_QKV + c0);
+    vstore4(s2, 0, conv_state + 2u * GDN_QKV + c0);
+  }
 }
 
-// Climb 8B: Fused Multi-Slot GDN Conv1D + SiLU + Q/K L2-Norm + beta/g Pre-Compute (C slots x B toks/slot)!
+// Climb 8B/10A: Fused Multi-Slot GDN Conv1D + SiLU + Q/K L2-Norm + beta/g (READ-ONLY on conv_pool -> zero ckpt_save!)
 // Grid: (65, C, 1), local: (32, 1, 1)
 __attribute__((intel_reqd_sub_group_size(32)))
 __kernel void gdn_conv_silu_prenorm_mblk(
@@ -850,7 +854,7 @@ __kernel void gdn_conv_silu_prenorm_mblk(
     return;
   }
   int sl = slot_arr[ci];
-  __global float *cs = conv_pool + (size_t)sl * (3ul * GDN_QKV);
+  __global const float *cs = conv_pool + (size_t)sl * (3ul * GDN_QKV);
   uint c0 = grp * 128u + lane * 4u;
   float4 s0 = vload4(0, cs + 0u * GDN_QKV + c0);
   float4 s1 = vload4(0, cs + 1u * GDN_QKV + c0);
@@ -875,24 +879,27 @@ __kernel void gdn_conv_silu_prenorm_mblk(
     vstore4(y, 0, qkv_out_m + idx);
     s0 = s1; s1 = s2; s2 = s3;
   }
-  vstore4(s0, 0, cs + 0u * GDN_QKV + c0);
-  vstore4(s1, 0, cs + 1u * GDN_QKV + c0);
-  vstore4(s2, 0, cs + 2u * GDN_QKV + c0);
 }
 
-// GDN Zero-Copy Rollback (conv + delta replay from backup for n_keep accepted tokens!)
+// GDN Zero-Copy In-Place Commit Replay (updates conv_state in-place AND computes SiLU'd tmp_qkv_out for n_keep tokens!)
 __attribute__((intel_reqd_sub_group_size(32)))
 __kernel void gdn_conv_replay_batch(
     __global const float *conv_state_bak, __global const float *qkv_in_m,
-    __global float *conv_state, int n_keep)
+    __global const ushort *conv_w_bf16, __global float *conv_state,
+    __global float *tmp_qkv_out, int n_keep)
 {
   uint c = get_global_id(0);
   if (c >= GDN_QKV) return;
+  __global const ushort *w = conv_w_bf16 + c * 4u;
+  float w0 = bf16_to_f32(w[0]), w1 = bf16_to_f32(w[1]), w2 = bf16_to_f32(w[2]), w3 = bf16_to_f32(w[3]);
   float s0 = conv_state_bak[0u * GDN_QKV + c];
   float s1 = conv_state_bak[1u * GDN_QKV + c];
   float s2 = conv_state_bak[2u * GDN_QKV + c];
   for (int m = 0; m < n_keep; ++m) {
-    float s3 = qkv_in_m[(size_t)m * GDN_QKV + c];
+    size_t idx = (size_t)m * GDN_QKV + c;
+    float s3 = qkv_in_m[idx];
+    float y = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
+    tmp_qkv_out[idx] = y / (1.0f + exp(-y));
     s0 = s1; s1 = s2; s2 = s3;
   }
   conv_state[0u * GDN_QKV + c] = s0;
@@ -2409,6 +2416,34 @@ __kernel void df2_rmsnorm_f16(
   }
 }
 
+// 10d2. Climb 10A: Compact Mask-Only Plain RMSNorm (skips C anchor rows dt=0 -> -25% lm_head/topk/D2H!)
+//       Grid: (1, C * (B - 1), 1), local: (32, 1, 1)
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void df2_rmsnorm_compact_mblk(
+    __global const float *x_in, __global const half *w_f16,
+    __global half *y_f16, int B)
+{
+  uint lane  = get_local_id(0);
+  uint m_out = get_group_id(1);
+  int K_d = B - 1;
+  int ci  = (int)m_out / K_d;
+  int k   = (int)m_out - ci * K_d;
+  int m_in = ci * B + 1 + k;
+  __global const float *xp = x_in + (size_t)m_in * H_DIM;
+  float ss = 0.0f;
+  for (uint i = lane * 4u; i < H_DIM; i += 128u) {
+    float4 v = vload4(0, xp + i);
+    ss += dot(v, v);
+  }
+  float rstd = rsqrt(sg32_sum(ss) * (1.0f / 2048.0f) + 1e-6f);
+  __global half *dst = y_f16 + (size_t)m_out * H_DIM;
+  for (uint i = lane * 4u; i < H_DIM; i += 128u) {
+    float4 v = vload4(0, xp + i);
+    float4 w = convert_float4(vload4(0, w_f16 + i));
+    vstore4(convert_half4(v * rstd * w), 0, dst + i);
+  }
+}
+
 // 10e. DFlash2 2-Tap Grouped Dynamic Causal Convolution (prepare side=0 / finish+res side=1):
 //      coef: [M, 2(side), 2(tap), 128(group)] FP32; base_k: [2, 2, 2048] FP16
 //      Grid: (64, M, 1), local: (32, 1, 1)
@@ -2769,7 +2804,7 @@ __kernel void copy_slots_u4(
   dst_pool[base] = src_pool[base];
 }
 
-// 12b. Multi-Slot Block PLE Dilated Conv1D + Add (C slots x B toks/slot = M):
+// 12b. Multi-Slot Block PLE Dilated Conv1D + Add (READ-ONLY on conv_pool -> zero ckpt_save!):
 //      Grid: (HC_DIM / 32, C, 1), local: (32, 1, 1)
 __attribute__((intel_reqd_sub_group_size(32)))
 __kernel void ple_dilated_conv_add_mblk(
@@ -2781,7 +2816,7 @@ __kernel void ple_dilated_conv_add_mblk(
   uint ci = get_group_id(1);
   if (ch >= HC_DIM) return;
   int sl = slot_arr[ci];
-  __global float *cs = conv_pool + (size_t)sl * (9ul * HC_DIM);
+  __global const float *cs = conv_pool + (size_t)sl * (9ul * HC_DIM);
   __global const half *w = conv_w + ch * 4u;
   float w0 = (float)w[0], w1 = (float)w[1], w2 = (float)w[2], w3 = (float)w[3];
   float s0 = cs[0u * HC_DIM + ch], s1 = cs[1u * HC_DIM + ch], s2 = cs[2u * HC_DIM + ch];
@@ -2795,12 +2830,9 @@ __kernel void ple_dilated_conv_add_mblk(
     streams_m[idx] += gated_m[idx] + y / (1.0f + exp(-y));
     s0 = s1; s1 = s2; s2 = s3; s3 = s4; s4 = s5; s5 = s6; s6 = s7; s7 = s8; s8 = x3;
   }
-  cs[0u * HC_DIM + ch] = s0; cs[1u * HC_DIM + ch] = s1; cs[2u * HC_DIM + ch] = s2;
-  cs[3u * HC_DIM + ch] = s3; cs[4u * HC_DIM + ch] = s4; cs[5u * HC_DIM + ch] = s5;
-  cs[6u * HC_DIM + ch] = s6; cs[7u * HC_DIM + ch] = s7; cs[8u * HC_DIM + ch] = s8;
 }
 
-// 12c. Multi-Slot Block PLE Rollback Replay (skips slots with n_acc >= B!):
+// 12c. Multi-Slot Block PLE In-Place Commit Replay (commits na=1..B in-place!):
 //      Grid: (HC_DIM / 32, C, 1), local: (32, 1, 1)
 __attribute__((intel_reqd_sub_group_size(32)))
 __kernel void ple_conv_replay_mblk(
@@ -2812,7 +2844,7 @@ __kernel void ple_conv_replay_mblk(
   uint ci = get_group_id(1);
   if (ch >= HC_DIM) return;
   int na = nacc_arr[ci];
-  if (na >= B) return;
+  if (na <= 0) return;
   int sl = slot_arr[ci];
   __global const float *cb = conv_bak_pool + (size_t)sl * (9ul * HC_DIM);
   __global float       *cs = conv_pool     + (size_t)sl * (9ul * HC_DIM);
@@ -2925,7 +2957,7 @@ __kernel void gdn_conv_replay_mblk(
   uint ci = get_group_id(1);
   if (ch >= GDN_QKV) return;
   int na = nacc_arr[ci];
-  if (na >= B) return;
+  if (na <= 0) return;
   int sl = slot_arr[ci];
   __global const float *cb = conv_bak_pool + (size_t)sl * (3ul * GDN_QKV);
   __global float       *cs = conv_pool     + (size_t)sl * (3ul * GDN_QKV);

@@ -524,14 +524,14 @@ struct EsimdDpasStream {
   template <int RC>
   static ESIMD_INLINE void run_grp_slice_rc(
       const fp16* xh_blk, const uint32_t* tr, float* dst,
-      int tiles_n, int N_dim, int tile_n0, int r0, int r1, int cnt) {
+      int tiles_n, int N_dim, int tile_n0, int r0, int r1, int cnt, int t0_tok = 0) {
     simd<float, RC * 16 * NT> acc = 0.0f;
     for (int r = r0; r < r1; ++r) {
       size_t t0 = (size_t)r * tiles_n + tile_n0;
       simd<uint32_t, NT * W> words, prevs;
       load_words<NT, W>(tr + t0 * W, words, prevs);
       if constexpr (PLANAR) { planarize<NT, D, G>(words); planarize<NT, D, G>(prevs); }
-      const fp16* xbase = xh_blk + (size_t)r * (MB * 16u);
+      const fp16* xbase = xh_blk + (size_t)r * (MB * 16u) + (size_t)t0_tok * 16u;
       simd<fp16, RC * 16> A = block_load<fp16, RC * 16>(xbase);
 #pragma unroll
       for (int j = 0; j < NT; ++j) {
@@ -547,15 +547,33 @@ struct EsimdDpasStream {
     for (int j = 0; j < NT; ++j)
 #pragma unroll
       for (int m = 0; m < RC; ++m)
-        if (m < cnt)
-          block_store<float, 16>(dst + (size_t)m * N_dim + (tile_n0 + j) * 16,
+        if (t0_tok + m < cnt)
+          block_store<float, 16>(dst + (size_t)(t0_tok + m) * N_dim + (tile_n0 + j) * 16,
                                  acc.template select<16, 1>((j * RC + m) * 16));
   }
 
   static ESIMD_INLINE void run_grp_slice(
       const fp16* xh_blk, const uint32_t* tr, float* dst,
       int tiles_n, int N_dim, int tile_n0, int r0, int r1, int cnt) {
-    // Climb 4: cnt-adaptive DPAS repeat count for MB=4/8!
+    // Climb 10A: NT=4 512B-coalesced bursts (2x fewer A-loads & threads; single 4-way dispatch -> fits L1 I-cache!)
+    if constexpr (NT == 4) {
+      if constexpr (MB <= 8) {
+        if (cnt == 1)      { run_grp_slice_rc<1>(xh_blk, tr, dst, tiles_n, N_dim, tile_n0, r0, r1, 1, 0); return; }
+        else if (cnt == 2) { run_grp_slice_rc<2>(xh_blk, tr, dst, tiles_n, N_dim, tile_n0, r0, r1, 2, 0); return; }
+        else if (cnt <= 4) { run_grp_slice_rc<4>(xh_blk, tr, dst, tiles_n, N_dim, tile_n0, r0, r1, cnt, 0); return; }
+        else               { run_grp_slice_rc<8>(xh_blk, tr, dst, tiles_n, N_dim, tile_n0, r0, r1, cnt, 0); return; }
+      } else {
+        for (int t0 = 0; t0 < cnt; t0 += 8) {
+          int rem = cnt - t0;
+          if (rem == 1)      run_grp_slice_rc<1>(xh_blk, tr, dst, tiles_n, N_dim, tile_n0, r0, r1, cnt, t0);
+          else if (rem == 2) run_grp_slice_rc<2>(xh_blk, tr, dst, tiles_n, N_dim, tile_n0, r0, r1, cnt, t0);
+          else if (rem <= 4) run_grp_slice_rc<4>(xh_blk, tr, dst, tiles_n, N_dim, tile_n0, r0, r1, cnt, t0);
+          else               run_grp_slice_rc<8>(xh_blk, tr, dst, tiles_n, N_dim, tile_n0, r0, r1, cnt, t0);
+        }
+        return;
+      }
+    }
+    // Climb 4: cnt-adaptive DPAS repeat count for MB=4/8/16!
     // At M=8 (~88% of active experts have cnt==1) -> 8x less A-load & 8x fewer DPAS beats!
     if constexpr (MB == 4) {
       if (cnt == 1) { run_grp_slice_rc<1>(xh_blk, tr, dst, tiles_n, N_dim, tile_n0, r0, r1, 1); return; }
@@ -979,12 +997,16 @@ DEF_MOE4_GU_GRP(EsimdMoeK4GuMB4,     4, 2)
 DEF_MOE4_DN_GRP(EsimdMoeK4DownMB4,   4, 2)
 DEF_MOE4_GU_GRP(EsimdMoeK4GuMB8,     8, 2)
 DEF_MOE4_DN_GRP(EsimdMoeK4DownMB8,   8, 2)
-DEF_MOE4_GU_GRP(EsimdMoeK4GuGrp16,  16, 2)
-DEF_MOE4_DN_GRP(EsimdMoeK4DownGrp16,16, 2)
-DEF_MOE4_GU_GRP(EsimdMoeK4GuGrp32,  32, 2)
-DEF_MOE4_DN_GRP(EsimdMoeK4DownGrp32,32, 2)
-DEF_MOE4_GU_GRP(EsimdMoeK4GuGrp64,  64, 1)
-DEF_MOE4_DN_GRP(EsimdMoeK4DownGrp64,64, 1)
+DEF_MOE4_GU_GRP(EsimdMoeK4GuMB8NT4,  8, 4)
+DEF_MOE4_DN_GRP(EsimdMoeK4DownMB8NT4,8, 4)
+DEF_MOE4_GU_GRP(EsimdMoeK4GuGrp16,   16, 2)
+DEF_MOE4_DN_GRP(EsimdMoeK4DownGrp16, 16, 2)
+DEF_MOE4_GU_GRP(EsimdMoeK4GuGrp16NT4,16, 4)
+DEF_MOE4_DN_GRP(EsimdMoeK4DownGrp16NT4,16, 4)
+DEF_MOE4_GU_GRP(EsimdMoeK4GuGrp32,   32, 2)
+DEF_MOE4_DN_GRP(EsimdMoeK4DownGrp32, 32, 2)
+DEF_MOE4_GU_GRP(EsimdMoeK4GuGrp64,   64, 1)
+DEF_MOE4_DN_GRP(EsimdMoeK4DownGrp64, 64, 1)
 
 // =========================================================================
 // 6. Hardware 2D-Block-Load VNNI FP16 Dense GEMM, GEMV, & Fused GR Up-Mix
@@ -1664,7 +1686,7 @@ struct EsimdGdnDeltaPrefill4Fast {
   const float* g_m;        // [M, 32]   (already exp(-softplus(a+dt_b)*exp(a_log))!)
   float* S_all;            // [32, 128, 128]
   float* out_raw_m;        // [M, 4096]
-  int M;
+  int M, write_S;
   void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
     int id = it.get_global_id(0);
     int cb = id & 31;
@@ -1717,16 +1739,18 @@ struct EsimdGdnDeltaPrefill4Fast {
       block_store<float, 4>(out_raw_m + (size_t)m * 4096u + vh * 128u + j0, outv * kRsqrt128);
     }
 
-    float* Sdst = Sp + j0;
-    for (int r = 0; r < 128; ++r) {
-      simd<float, 4> row;
-      row[0] = S0[r]; row[1] = S1[r]; row[2] = S2[r]; row[3] = S3[r];
-      block_store<float, 4>(Sdst + (size_t)r * 128u, row);
+    if (write_S) {
+      float* Sdst = Sp + j0;
+      for (int r = 0; r < 128; ++r) {
+        simd<float, 4> row;
+        row[0] = S0[r]; row[1] = S1[r]; row[2] = S2[r]; row[3] = S3[r];
+        block_store<float, 4>(Sdst + (size_t)r * 128u, row);
+      }
     }
   }
 };
 
-// Climb 6B: 100% Register-Resident ESIMD Multi-Slot GDN DeltaNet (C=1..4, B=1..4!)
+// Climb 6B/10A: 100% Register-Resident READ-ONLY ESIMD Multi-Slot GDN DeltaNet (-480 MiB DRAM writes at C=8!)
 // Grid 1D = 32 * 32 * C = 1024 * C threads (~56 GRFs -> ZERO spills!)
 struct EsimdGdnDeltaMblk4Fast {
   const float* qkv_norm_m; // [C*B, 8192] (Q/K already L2-normalized by k_gdn_prenorm!)
@@ -1791,13 +1815,6 @@ struct EsimdGdnDeltaMblk4Fast {
       outv[2] = reduce<float>(qv * S2, std::plus<>{});
       outv[3] = reduce<float>(qv * S3, std::plus<>{});
       block_store<float, 4>(out_raw_m + (size_t)m * 4096u + vh * 128u + j0, outv * kRsqrt128);
-    }
-
-    float* Sdst = Sp + j0;
-    for (int r = 0; r < 128; ++r) {
-      simd<float, 4> row;
-      row[0] = S0[r]; row[1] = S1[r]; row[2] = S2[r]; row[3] = S3[r];
-      block_store<float, 4>(Sdst + (size_t)r * 128u, row);
     }
   }
 };
@@ -1899,7 +1916,7 @@ struct EsimdGdnDeltaReplayMblk4Fast {
     int ci = rem >> 5;
     if (ci >= C) return;
     int na = nacc_arr[ci];
-    if (na >= B) return;
+    if (na <= 0) return;
     int kh = vh >> 1;
     int j0 = cb * 4;
     int sl = slot_arr[ci];
@@ -2226,6 +2243,65 @@ struct EsimdQ8Gemm8x16 {
   }
 };
 
+struct EsimdQ8Gemm16x16 {
+  const int8_t* W_q8; const float* W_sc; const fp16* X; float* Y;
+  int M, K_dim, N_dim, act_mode; float scale; int P_split;
+  void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+    int id = it.get_global_id(0);
+    int n_tiles = N_dim >> 4;
+    int m_blks  = (M + 15) >> 4;
+    int nt  = id % n_tiles;
+    int rem = id / n_tiles;
+    int mb  = rem % m_blks;
+    int pid = rem / m_blks;
+    int n0  = nt * 16;
+    int m0  = mb * 16;
+    if (m0 >= M || n0 >= N_dim || pid >= P_split) return;
+    int mrows = M - m0; if (mrows > 16) mrows = 16;
+
+    int tk_tot  = K_dim >> 4;
+    int k32_tot = K_dim >> 5;
+    int kt0 = ((k32_tot * pid) / P_split) << 1;
+    int kt1 = ((k32_tot * (pid + 1)) / P_split) << 1;
+
+    const unsigned k_bytes_m1 = (unsigned)(K_dim * 2 - 1);
+    const unsigned m_rows_m1  = (unsigned)(M - 1);
+    const int8_t* wp_base = W_q8 + (size_t)nt * (size_t)tk_tot * 256u;
+
+    simd<float, 16 * 16> acc = 0.0f;
+    for (int kt = kt0; kt < kt1; kt += 2) {
+      int k0 = kt << 4;
+      const int8_t* wp = wp_base + (size_t)kt * 256u;
+      simd<fp16, 256> B0 = convert<fp16>(block_load<int8_t, 256>(wp));
+      simd<fp16, 256> B1 = convert<fp16>(block_load<int8_t, 256>(wp + 256u));
+      {
+        simd<fp16, 256> A01 = exp_esimd::lsc_load_2d<fp16, 16, 8, 2, false, false>(X, k_bytes_m1, m_rows_m1, k_bytes_m1, k0, m0);
+        auto c = acc.template select<128, 1>(0);
+        simd<float, 128> t = xmx::dpas<8, 8, float, float, fp16, fp16>(simd<float, 128>(c), B0, A01.template select<128, 1>(0).read());
+        c = xmx::dpas<8, 8, float, float, fp16, fp16>(t, B1, A01.template select<128, 1>(128).read());
+      }
+      if (mrows > 8) {
+        simd<fp16, 256> A01 = exp_esimd::lsc_load_2d<fp16, 16, 8, 2, false, false>(X, k_bytes_m1, m_rows_m1, k_bytes_m1, k0, m0 + 8);
+        auto c = acc.template select<128, 1>(128);
+        simd<float, 128> t = xmx::dpas<8, 8, float, float, fp16, fp16>(simd<float, 128>(c), B0, A01.template select<128, 1>(0).read());
+        c = xmx::dpas<8, 8, float, float, fp16, fp16>(t, B1, A01.template select<128, 1>(128).read());
+      }
+    }
+    simd<float, 16> sc = block_load<float, 16>(W_sc + n0);
+    if (P_split == 1) sc *= scale;
+    float* Ydst = Y + (size_t)pid * (size_t)M * (size_t)N_dim;
+    for (int m = 0; m < mrows; ++m) {
+      simd<float, 16> v = acc.template select<16, 1>(m * 16) * sc;
+      if (P_split == 1) {
+        if (act_mode == 1)      v = v / (1.0f + sycl::ext::intel::esimd::exp(-v));
+        else if (act_mode == 2) v = 1.0f / (1.0f + sycl::ext::intel::esimd::exp(-v));
+        else if (act_mode == 3) v = 2.0f / (1.0f + sycl::ext::intel::esimd::exp(-v));
+      }
+      block_store<float, 16>(Ydst + (size_t)(m0 + m) * N_dim + n0, v);
+    }
+  }
+};
+
 struct EsimdQ8Gemm32x32 {
   const int8_t* W_q8; const float* W_sc; const fp16* X; float* Y;
   int M, K_dim, N_dim, act_mode; float scale; int P_split;
@@ -2511,11 +2587,23 @@ REGISTER_K(EsimdMoeK4GuMB8)
 #ifdef K_EsimdMoeK4DownMB8
 REGISTER_K(EsimdMoeK4DownMB8)
 #endif
+#ifdef K_EsimdMoeK4GuMB8NT4
+REGISTER_K(EsimdMoeK4GuMB8NT4)
+#endif
+#ifdef K_EsimdMoeK4DownMB8NT4
+REGISTER_K(EsimdMoeK4DownMB8NT4)
+#endif
 #ifdef K_EsimdMoeK4GuGrp16
 REGISTER_K(EsimdMoeK4GuGrp16)
 #endif
 #ifdef K_EsimdMoeK4DownGrp16
 REGISTER_K(EsimdMoeK4DownGrp16)
+#endif
+#ifdef K_EsimdMoeK4GuGrp16NT4
+REGISTER_K(EsimdMoeK4GuGrp16NT4)
+#endif
+#ifdef K_EsimdMoeK4DownGrp16NT4
+REGISTER_K(EsimdMoeK4DownGrp16NT4)
 #endif
 #ifdef K_EsimdMoeK4GuGrp32
 REGISTER_K(EsimdMoeK4GuGrp32)
@@ -2570,6 +2658,9 @@ REGISTER_K(EsimdQsaAttnGqa8Dpas)
 #endif
 #ifdef K_EsimdQ8Gemm8x16
 REGISTER_K(EsimdQ8Gemm8x16)
+#endif
+#ifdef K_EsimdQ8Gemm16x16
+REGISTER_K(EsimdQ8Gemm16x16)
 #endif
 #ifdef K_EsimdQ8Gemm32x32
 REGISTER_K(EsimdQ8Gemm32x32)
