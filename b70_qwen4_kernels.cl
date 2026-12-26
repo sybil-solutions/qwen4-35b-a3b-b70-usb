@@ -2381,7 +2381,7 @@ __kernel void df2_swa_attn_split(
 
   int si0 = (n_steps * (int)pid) / P_kv;
   int si1 = (n_steps * (int)(pid + 1u)) / P_kv;
-  size_t ml_off = (((size_t)pid * 8ul + (size_t)l) * 16ul + (size_t)qh) * 2ul;
+  size_t ml_off = (((size_t)pid * 16ul + (size_t)l) * 16ul + (size_t)qh) * 2ul;
   if (si0 >= si1) {
     if (lane == 0u) { part_ml[ml_off] = -1e30f; part_ml[ml_off + 1ul] = 0.0f; }
     return;
@@ -2422,7 +2422,7 @@ __kernel void df2_swa_attn_split(
       acc = fma((float4)(w), convert_float4(vload4(lane, vp)), acc);
     }
   }
-  vstore4(acc, lane, part_o + (((size_t)pid * 8ul + (size_t)l) * 16ul + (size_t)qh) * 128ul);
+  vstore4(acc, lane, part_o + (((size_t)pid * 16ul + (size_t)l) * 16ul + (size_t)qh) * 128ul);
   if (lane == 0u) { part_ml[ml_off] = m_max; part_ml[ml_off + 1ul] = l_sum; }
 }
 
@@ -2437,18 +2437,18 @@ __kernel void df2_swa_attn_combine(
   uint l    = get_group_id(1);
   float m_max = -1e30f;
   for (int p = 0; p < P_kv; ++p) {
-    size_t idx = (((size_t)p * 8ul + (size_t)l) * 16ul + (size_t)qh) * 2ul;
+    size_t idx = (((size_t)p * 16ul + (size_t)l) * 16ul + (size_t)qh) * 2ul;
     if (part_ml[idx + 1ul] > 0.0f) m_max = fmax(m_max, part_ml[idx]);
   }
   float4 acc = (float4)(0.0f);
   float l_tot = 0.0f;
   for (int p = 0; p < P_kv; ++p) {
-    size_t idx = (((size_t)p * 8ul + (size_t)l) * 16ul + (size_t)qh) * 2ul;
+    size_t idx = (((size_t)p * 16ul + (size_t)l) * 16ul + (size_t)qh) * 2ul;
     float lp = part_ml[idx + 1ul];
     if (lp > 0.0f) {
       float w = native_exp2(part_ml[idx] - m_max);
       l_tot += w * lp;
-      acc = fma((float4)(w), vload4(lane, part_o + (((size_t)p * 8ul + (size_t)l) * 16ul + (size_t)qh) * 128ul), acc);
+      acc = fma((float4)(w), vload4(lane, part_o + (((size_t)p * 16ul + (size_t)l) * 16ul + (size_t)qh) * 128ul), acc);
     }
   }
   vstore4(convert_half4(acc * (1.0f / fmax(l_tot, 1e-20f))), lane, o_f16 + ((size_t)l * 16ul + (size_t)qh) * 128ul);
@@ -3127,7 +3127,7 @@ __kernel void df2_swa_attn_split_mblk(
 
   int si0 = (n_steps * (int)pid) / P_kv;
   int si1 = (n_steps * (int)(pid + 1u)) / P_kv;
-  size_t ml_off = (((size_t)pid * 8ul + (size_t)m) * 16ul + (size_t)qh) * 2ul;
+  size_t ml_off = (((size_t)pid * 16ul + (size_t)m) * 16ul + (size_t)qh) * 2ul;
   if (si0 >= si1) {
     if (lane == 0u) { part_ml[ml_off] = -1e30f; part_ml[ml_off + 1ul] = 0.0f; }
     return;
@@ -3171,6 +3171,6 @@ __kernel void df2_swa_attn_split_mblk(
       acc = fma((float4)(w), convert_float4(vload4(lane, vp)), acc);
     }
   }
-  vstore4(acc, lane, part_o + (((size_t)pid * 8ul + (size_t)m) * 16ul + (size_t)qh) * 128ul);
+  vstore4(acc, lane, part_o + (((size_t)pid * 16ul + (size_t)m) * 16ul + (size_t)qh) * 128ul);
   if (lane == 0u) { part_ml[ml_off] = m_max; part_ml[ml_off + 1ul] = l_sum; }
 }

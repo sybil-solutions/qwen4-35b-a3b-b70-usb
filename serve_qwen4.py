@@ -502,7 +502,7 @@ class EngineServer:
                 break
             C = len(active)
             if use_df2 and all(a.pos + 5 < stride for a in active):
-                B = 4 if C <= 2 else 2
+                B = 4
                 K_d = B - 1
                 # If concurrency dropped (e.g. C=3->2 so K_d rose 1->3), refresh drafts cleanly!
                 for a in active:

@@ -535,6 +535,11 @@ struct EsimdDpasStream {
       if (cnt <= 4) { run_grp_slice_rc<4>(xh_blk, tr, dst, tiles_n, N_dim, tile_n0, r0, r1, cnt); return; }
       run_grp_slice_rc<8>(xh_blk, tr, dst, tiles_n, N_dim, tile_n0, r0, r1, cnt);
       return;
+    } else if constexpr (MB == 16) {
+      if (cnt == 1) { run_grp_slice_rc<1>(xh_blk, tr, dst, tiles_n, N_dim, tile_n0, r0, r1, 1); return; }
+      if (cnt == 2) { run_grp_slice_rc<2>(xh_blk, tr, dst, tiles_n, N_dim, tile_n0, r0, r1, 2); return; }
+      if (cnt <= 4) { run_grp_slice_rc<4>(xh_blk, tr, dst, tiles_n, N_dim, tile_n0, r0, r1, cnt); return; }
+      if (cnt <= 8) { run_grp_slice_rc<8>(xh_blk, tr, dst, tiles_n, N_dim, tile_n0, r0, r1, cnt); return; }
     }
     simd<float, MB * 16 * NT> acc = 0.0f;
     for (int r = r0; r < r1; ++r) {
@@ -1282,6 +1287,238 @@ struct EsimdGdnDeltaPrefill4Fast {
   }
 };
 
+// Climb 6B: 100% Register-Resident ESIMD Multi-Slot GDN DeltaNet (C=1..4, B=1..4!)
+// Grid 1D = 32 * 32 * C = 1024 * C threads (~56 GRFs -> ZERO spills!)
+struct EsimdGdnDeltaMblk4Fast {
+  const float* qkv_norm_m; // [C*B, 8192] (Q/K already L2-normalized by k_gdn_prenorm!)
+  const float* beta_m;     // [C*B, 32]   (already sigmoid!)
+  const float* g_m;        // [C*B, 32]   (already exp(-softplus*ea)!)
+  float* S_slots;          // [MAX_SLOTS, 32, 128, 128]
+  float* out_raw_m;        // [C*B, 4096]
+  const int* slot_arr;     // [C]
+  int C, B;
+  void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+    int id = it.get_global_id(0);
+    int cb = id & 31;
+    int rem = id >> 5;
+    int vh = rem & 31;
+    int ci = rem >> 5;
+    if (ci >= C) return;
+    int kh = vh >> 1;
+    int j0 = cb * 4;
+    int sl = slot_arr[ci];
+
+    simd<float, 128> S0, S1, S2, S3;
+    float* Sp = S_slots + ((size_t)sl * 32u + (size_t)vh) * 16384u;
+    const unsigned s_bytes_m1 = 128u * 4u - 1u;
+#pragma unroll
+    for (int rb = 0; rb < 4; ++rb) {
+      simd<float, 128> blk = exp_esimd::lsc_load_2d<float, 4, 32, 1, true, false>(
+          Sp, s_bytes_m1, 127u, s_bytes_m1, j0, rb * 32);
+      S0.select<32, 1>(rb * 32) = blk.select<32, 1>(0);
+      S1.select<32, 1>(rb * 32) = blk.select<32, 1>(32);
+      S2.select<32, 1>(rb * 32) = blk.select<32, 1>(64);
+      S3.select<32, 1>(rb * 32) = blk.select<32, 1>(96);
+    }
+
+    int m0 = ci * B;
+    for (int t = 0; t < B; ++t) {
+      int m = m0 + t;
+      const float* qkv = qkv_norm_m + (size_t)m * 8192u;
+      simd<float, 128> qv = block_load<float, 128>(qkv + kh * 128u);
+      simd<float, 128> kv = block_load<float, 128>(qkv + 2048u + kh * 128u);
+      float beta_h = beta_m[(size_t)m * 32u + vh];
+      float g_h    = g_m[(size_t)m * 32u + vh];
+
+      float p0 = reduce<float>(kv * S0, std::plus<>{});
+      float p1 = reduce<float>(kv * S1, std::plus<>{});
+      float p2 = reduce<float>(kv * S2, std::plus<>{});
+      float p3 = reduce<float>(kv * S3, std::plus<>{});
+
+      simd<float, 4> vv = block_load<float, 4>(qkv + 4096u + vh * 128u + j0);
+      float d0 = (vv[0] - p0 * g_h) * beta_h;
+      float d1 = (vv[1] - p1 * g_h) * beta_h;
+      float d2 = (vv[2] - p2 * g_h) * beta_h;
+      float d3 = (vv[3] - p3 * g_h) * beta_h;
+
+      S0 = S0 * g_h + kv * d0;
+      S1 = S1 * g_h + kv * d1;
+      S2 = S2 * g_h + kv * d2;
+      S3 = S3 * g_h + kv * d3;
+
+      simd<float, 4> outv;
+      outv[0] = reduce<float>(qv * S0, std::plus<>{});
+      outv[1] = reduce<float>(qv * S1, std::plus<>{});
+      outv[2] = reduce<float>(qv * S2, std::plus<>{});
+      outv[3] = reduce<float>(qv * S3, std::plus<>{});
+      block_store<float, 4>(out_raw_m + (size_t)m * 4096u + vh * 128u + j0, outv * kRsqrt128);
+    }
+
+    float* Sdst = Sp + j0;
+    for (int r = 0; r < 128; ++r) {
+      simd<float, 4> row;
+      row[0] = S0[r]; row[1] = S1[r]; row[2] = S2[r]; row[3] = S3[r];
+      block_store<float, 4>(Sdst + (size_t)r * 128u, row);
+    }
+  }
+};
+
+static ESIMD_INLINE float bf16_u16_to_f32(uint16_t b) {
+  uint32_t u = ((uint32_t)b) << 16;
+  return sycl::bit_cast<float>(u);
+}
+
+// Climb 6B: 100% Register-Resident ESIMD Single-Slot GDN Rollback Replay (1R + 1W of S!)
+// Grid 1D = 32 * 32 = 1024 threads
+struct EsimdGdnDeltaReplay4Fast {
+  const float* S_bak;      // [32, 128, 128]
+  const float* qkv_m;      // [n_keep, 8192] (raw SiLU'd QKV; K is L2-normalized inside!)
+  const float* b_in_m;     // [n_keep, 32]
+  const float* a_in_m;     // [n_keep, 32]
+  const uint16_t* dt_bias; // [32] BF16
+  const uint16_t* a_log;   // [32] BF16
+  float* S_all;            // [32, 128, 128]
+  int n_keep;
+  void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+    int id = it.get_global_id(0);
+    int cb = id & 31;
+    int vh = id >> 5;
+    if (vh >= 32) return;
+    int kh = vh >> 1;
+    int j0 = cb * 4;
+
+    simd<float, 128> S0, S1, S2, S3;
+    const float* Sb = S_bak + (size_t)vh * 16384u;
+    const unsigned s_bytes_m1 = 128u * 4u - 1u;
+#pragma unroll
+    for (int rb = 0; rb < 4; ++rb) {
+      simd<float, 128> blk = exp_esimd::lsc_load_2d<float, 4, 32, 1, true, false>(
+          Sb, s_bytes_m1, 127u, s_bytes_m1, j0, rb * 32);
+      S0.select<32, 1>(rb * 32) = blk.select<32, 1>(0);
+      S1.select<32, 1>(rb * 32) = blk.select<32, 1>(32);
+      S2.select<32, 1>(rb * 32) = blk.select<32, 1>(64);
+      S3.select<32, 1>(rb * 32) = blk.select<32, 1>(96);
+    }
+
+    float dt_b = bf16_u16_to_f32(dt_bias[vh]);
+    float ea   = sycl::ext::intel::esimd::exp(bf16_u16_to_f32(a_log[vh]));
+    for (int m = 0; m < n_keep; ++m) {
+      const float* qkv = qkv_m + (size_t)m * 8192u;
+      simd<float, 128> kv = block_load<float, 128>(qkv + 2048u + kh * 128u);
+      float kn = reduce<float>(kv * kv, std::plus<>{});
+      kv = kv * sycl::ext::intel::esimd::rsqrt(kn + 1e-6f);
+
+      float beta_h = 1.0f / (1.0f + sycl::ext::intel::esimd::exp(-b_in_m[(size_t)m * 32u + vh]));
+      float av = a_in_m[(size_t)m * 32u + vh] + dt_b;
+      float sp = (av > 20.0f) ? av : sycl::ext::intel::esimd::log(1.0f + sycl::ext::intel::esimd::exp(av));
+      float g_h = sycl::ext::intel::esimd::exp(-sp * ea);
+
+      float p0 = reduce<float>(kv * S0, std::plus<>{});
+      float p1 = reduce<float>(kv * S1, std::plus<>{});
+      float p2 = reduce<float>(kv * S2, std::plus<>{});
+      float p3 = reduce<float>(kv * S3, std::plus<>{});
+
+      simd<float, 4> vv = block_load<float, 4>(qkv + 4096u + vh * 128u + j0);
+      float d0 = (vv[0] - p0 * g_h) * beta_h;
+      float d1 = (vv[1] - p1 * g_h) * beta_h;
+      float d2 = (vv[2] - p2 * g_h) * beta_h;
+      float d3 = (vv[3] - p3 * g_h) * beta_h;
+
+      S0 = S0 * g_h + kv * d0;
+      S1 = S1 * g_h + kv * d1;
+      S2 = S2 * g_h + kv * d2;
+      S3 = S3 * g_h + kv * d3;
+    }
+
+    float* Sdst = S_all + (size_t)vh * 16384u + j0;
+    for (int r = 0; r < 128; ++r) {
+      simd<float, 4> row;
+      row[0] = S0[r]; row[1] = S1[r]; row[2] = S2[r]; row[3] = S3[r];
+      block_store<float, 4>(Sdst + (size_t)r * 128u, row);
+    }
+  }
+};
+
+// Climb 6B: 100% Register-Resident ESIMD Multi-Slot GDN Rollback Replay (skips slots with nacc >= B!)
+// Grid 1D = 32 * 32 * C = 1024 * C threads
+struct EsimdGdnDeltaReplayMblk4Fast {
+  const float* S_bak_slots; // [MAX_SLOTS, 32, 128, 128]
+  const float* qkv_m;       // [C*B, 8192]
+  const float* b_in_m;      // [C*B, 32]
+  const float* a_in_m;      // [C*B, 32]
+  const uint16_t* dt_bias;  // [32] BF16
+  const uint16_t* a_log;    // [32] BF16
+  float* S_slots;           // [MAX_SLOTS, 32, 128, 128]
+  const int* slot_arr;      // [C]
+  const int* nacc_arr;      // [C]
+  int C, B;
+  void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+    int id = it.get_global_id(0);
+    int cb = id & 31;
+    int rem = id >> 5;
+    int vh = rem & 31;
+    int ci = rem >> 5;
+    if (ci >= C) return;
+    int na = nacc_arr[ci];
+    if (na >= B) return;
+    int kh = vh >> 1;
+    int j0 = cb * 4;
+    int sl = slot_arr[ci];
+
+    simd<float, 128> S0, S1, S2, S3;
+    const float* Sb = S_bak_slots + ((size_t)sl * 32u + (size_t)vh) * 16384u;
+    const unsigned s_bytes_m1 = 128u * 4u - 1u;
+#pragma unroll
+    for (int rb = 0; rb < 4; ++rb) {
+      simd<float, 128> blk = exp_esimd::lsc_load_2d<float, 4, 32, 1, true, false>(
+          Sb, s_bytes_m1, 127u, s_bytes_m1, j0, rb * 32);
+      S0.select<32, 1>(rb * 32) = blk.select<32, 1>(0);
+      S1.select<32, 1>(rb * 32) = blk.select<32, 1>(32);
+      S2.select<32, 1>(rb * 32) = blk.select<32, 1>(64);
+      S3.select<32, 1>(rb * 32) = blk.select<32, 1>(96);
+    }
+
+    float dt_b = bf16_u16_to_f32(dt_bias[vh]);
+    float ea   = sycl::ext::intel::esimd::exp(bf16_u16_to_f32(a_log[vh]));
+    int m0 = ci * B;
+    for (int t = 0; t < na; ++t) {
+      int m = m0 + t;
+      const float* qkv = qkv_m + (size_t)m * 8192u;
+      simd<float, 128> kv = block_load<float, 128>(qkv + 2048u + kh * 128u);
+      float kn = reduce<float>(kv * kv, std::plus<>{});
+      kv = kv * sycl::ext::intel::esimd::rsqrt(kn + 1e-6f);
+
+      float beta_h = 1.0f / (1.0f + sycl::ext::intel::esimd::exp(-b_in_m[(size_t)m * 32u + vh]));
+      float av = a_in_m[(size_t)m * 32u + vh] + dt_b;
+      float sp = (av > 20.0f) ? av : sycl::ext::intel::esimd::log(1.0f + sycl::ext::intel::esimd::exp(av));
+      float g_h = sycl::ext::intel::esimd::exp(-sp * ea);
+
+      float p0 = reduce<float>(kv * S0, std::plus<>{});
+      float p1 = reduce<float>(kv * S1, std::plus<>{});
+      float p2 = reduce<float>(kv * S2, std::plus<>{});
+      float p3 = reduce<float>(kv * S3, std::plus<>{});
+
+      simd<float, 4> vv = block_load<float, 4>(qkv + 4096u + vh * 128u + j0);
+      float d0 = (vv[0] - p0 * g_h) * beta_h;
+      float d1 = (vv[1] - p1 * g_h) * beta_h;
+      float d2 = (vv[2] - p2 * g_h) * beta_h;
+      float d3 = (vv[3] - p3 * g_h) * beta_h;
+
+      S0 = S0 * g_h + kv * d0;
+      S1 = S1 * g_h + kv * d1;
+      S2 = S2 * g_h + kv * d2;
+      S3 = S3 * g_h + kv * d3;
+    }
+
+    float* Sdst = S_slots + ((size_t)sl * 32u + (size_t)vh) * 16384u + j0;
+    for (int r = 0; r < 128; ++r) {
+      simd<float, 4> row;
+      row[0] = S0[r]; row[1] = S1[r]; row[2] = S2[r]; row[3] = S3[r];
+      block_store<float, 4>(Sdst + (size_t)r * 128u, row);
+    }
+  }
+};
+
 // =========================================================================
 // 8. QSA Block-4 Sparse Indexer 4-Head Shared-K XMX DPAS Scorer (FP16 & FP32 out!)
 //    Works up to full 1,048,576 tokens (262,144 blocks)!
@@ -1610,6 +1847,15 @@ REGISTER_K(EsimdGrUpMix2D8x16Split)
 #endif
 #ifdef K_EsimdGdnDeltaPrefill4Fast
 REGISTER_K(EsimdGdnDeltaPrefill4Fast)
+#endif
+#ifdef K_EsimdGdnDeltaMblk4Fast
+REGISTER_K(EsimdGdnDeltaMblk4Fast)
+#endif
+#ifdef K_EsimdGdnDeltaReplay4Fast
+REGISTER_K(EsimdGdnDeltaReplay4Fast)
+#endif
+#ifdef K_EsimdGdnDeltaReplayMblk4Fast
+REGISTER_K(EsimdGdnDeltaReplayMblk4Fast)
 #endif
 #ifdef K_EsimdIdxScoreDpas8x16H4F16
 REGISTER_K(EsimdIdxScoreDpas8x16H4F16)

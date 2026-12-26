@@ -55,6 +55,9 @@ KERNELS = [
     "EsimdGrUpMix2D8x16",
     "EsimdGrUpMix2D8x16Split",
     "EsimdGdnDeltaPrefill4Fast",
+    "EsimdGdnDeltaMblk4Fast",
+    "EsimdGdnDeltaReplay4Fast",
+    "EsimdGdnDeltaReplayMblk4Fast",
     "EsimdIdxScoreDpas8x16H4F16",
     "EsimdQsaAttnGqa8Dpas",
 ]

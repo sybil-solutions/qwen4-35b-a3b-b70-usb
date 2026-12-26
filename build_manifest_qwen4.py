@@ -152,7 +152,8 @@ ESIMD_KERNELS = [
     "EsimdMoeK4GuGrp32", "EsimdMoeK4DownGrp32",
     "EsimdMoeK4GuGrp64", "EsimdMoeK4DownGrp64",
     "EsimdF16Gemm2D32x32", "EsimdF16Gemm2D64x16", "EsimdF16GemvM1", "EsimdF16Gemm2D8x16",
-    "EsimdGrUpMix2D32x16", "EsimdGrUpMix2D8x16", "EsimdGrUpMix2D8x16Split", "EsimdGdnDeltaPrefill4Fast",
+    "EsimdGrUpMix2D32x16", "EsimdGrUpMix2D8x16", "EsimdGrUpMix2D8x16Split",
+    "EsimdGdnDeltaPrefill4Fast", "EsimdGdnDeltaMblk4Fast", "EsimdGdnDeltaReplay4Fast", "EsimdGdnDeltaReplayMblk4Fast",
     "EsimdIdxScoreDpas8x16H4F16", "EsimdQsaAttnGqa8Dpas",
 ]
 
