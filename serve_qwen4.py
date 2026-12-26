@@ -314,6 +314,14 @@ class EngineServer:
             ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
             ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
         ]
+        L.qw4_prefill_batch_short.argtypes = [
+            ctypes.c_void_p, ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int), ctypes.c_int,
+            ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+        ]
         L.qw4_get_stats.argtypes   = [ctypes.c_void_p, ctypes.POINTER(Qwen4Stats)]
         L.qw4_reset_stats.argtypes = [ctypes.c_void_p]
 
@@ -498,15 +506,106 @@ class EngineServer:
                 r.done_ev.set()
                 free_slots.append(sl)
 
-        for r in reqs:
-            admit(r)
+        def admit_batch(batch_reqs: List[GenRequest]):
+            if not batch_reqs:
+                return
+            # Climb 11B: Greedily bucket text prompts (len <= 256) where len(bucket) * max_len <= 512 into
+            # batched 40-layer prefill + batched initial DFlash2 draft!
+            # Example: C=4 [46,86,51,63] -> 1 bucket (4*86=344<=512)!
+            #          C=8 [46,86,51,63,48,90,48,48] -> 2 buckets: 6*63=378 + 2*90=180 (ZERO serial prefills)!
+            cand = [
+                r for r in batch_reqs
+                if use_df2 and r.img_embs_f16 is None and r.pos_3d is None and 1 <= len(r.prompt_ids) <= 256
+            ]
+            other_reqs = [r for r in batch_reqs if r not in cand]
+            cand.sort(key=lambda r: len(r.prompt_ids))
+            buckets: List[List[GenRequest]] = []
+            cur_b: List[GenRequest] = []
+            for r in cand:
+                L = len(r.prompt_ids)
+                if cur_b and (len(cur_b) + 1) * L <= 512:
+                    cur_b.append(r)
+                else:
+                    if cur_b:
+                        buckets.append(cur_b)
+                    cur_b = [r]
+            if cur_b:
+                buckets.append(cur_b)
+            print(f"[admit_batch] n={len(batch_reqs)} buckets={[[len(r.prompt_ids) for r in b] for b in buckets]} other={len(other_reqs)}", flush=True)
+
+            for bk in buckets:
+                if len(bk) < 2:
+                    other_reqs.extend(bk)
+                    continue
+                C = len(bk)
+                B_pf = max(len(r.prompt_ids) for r in bk)
+                sls = [free_slots.pop(0) for _ in range(C)]
+                kvbs = [sl * stride for sl in sls]
+                lens = [len(r.prompt_ids) for r in bk]
+                flat = []
+                for r in bk:
+                    flat.extend(r.prompt_ids)
+                    if len(r.prompt_ids) < B_pf:
+                        flat.extend([0] * (B_pf - len(r.prompt_ids)))
+                sl_a   = (ctypes.c_int * C)(*sls)
+                kvb_a  = (ctypes.c_int * C)(*kvbs)
+                ft_a   = (ctypes.c_int * (C * B_pf))(*flat)
+                ln_a   = (ctypes.c_int * C)(*lens)
+                tm_a   = (ctypes.c_float * C)(*[float(r.temperature) for r in bk])
+                tp_a   = (ctypes.c_float * C)(*[float(r.top_p) for r in bk])
+                tk_a   = (ctypes.c_int * C)(*[int(r.top_k) for r in bk])
+                rn_a   = (ctypes.c_uint64 * C)(*[int(r.seed) for r in bk])
+                t0_out = (ctypes.c_int * C)()
+                dr_out = (ctypes.c_int * (C * 7))()
+                K_init = self._mblk_B_for_C(C) - 1
+                try:
+                    self.lib.qw4_prefill_batch_short(
+                        self.handle, C, sl_a, kvb_a, ft_a, ln_a, B_pf,
+                        tm_a, tp_a, tk_a, rn_a, t0_out, dr_out
+                    )
+                    t_now = time.perf_counter()
+                    for ci, r in enumerate(bk):
+                        sl = sls[ci]
+                        kv_b = kvbs[ci]
+                        tok0 = int(t0_out[ci])
+                        r.t_first_tok = t_now
+                        r.ttft_ms = (r.t_first_tok - r.t_submit) * 1e3
+                        r.out_ids.append(tok0)
+                        r.push_tok(tok0)
+                        if tok0 in EOS_IDS or r.max_tokens <= 1 or r.cancelled:
+                            r.finish_reason = "stop" if tok0 in EOS_IDS else "length"
+                            r.t_end = t_now
+                            r.push_tok(None)
+                            r.done_ev.set()
+                            free_slots.append(sl)
+                            continue
+                        drafts = [int(dr_out[ci * 7 + k]) for k in range(K_init)]
+                        active.append(ActiveSlot(
+                            sl, kv_b, r, tok0,
+                            (r.seed ^ (sl + 1) * 0x9E3779B97F4A7C15) & ((1 << 64) - 1),
+                            len(r.prompt_ids), drafts
+                        ))
+                except Exception as e:
+                    for ci, r in enumerate(bk):
+                        r.error = str(e)
+                        r.t_end = time.perf_counter()
+                        r.push_tok(None)
+                        r.done_ev.set()
+                        free_slots.append(sls[ci])
+            for r in other_reqs:
+                admit(r)
+
+        admit_batch(reqs)
 
         while active:
-            while free_slots and not self.pending.empty():
+            new_reqs: List[GenRequest] = []
+            while len(new_reqs) < len(free_slots) and not self.pending.empty():
                 try:
-                    admit(self.pending.get_nowait())
+                    new_reqs.append(self.pending.get_nowait())
                 except queue.Empty:
                     break
+            if new_reqs:
+                admit_batch(new_reqs)
             if not active:
                 break
             C = len(active)
@@ -602,14 +701,16 @@ class EngineServer:
         while True:
             first = self.pending.get()
             batch = [first]
-            # Short 4 ms coalesce window so simultaneous C=2..8 requests immediately batch!
-            t_dead = time.perf_counter() + 0.004
+            # Short 4 ms coalesce window (extends +6 ms once >=2 requests arrive so all C=4..8 batch into 1 prefill!)
+            t_start = time.perf_counter()
+            t_dead = t_start + 0.004
             while len(batch) < 8:
                 rem = t_dead - time.perf_counter()
                 if rem <= 0:
                     break
                 try:
                     batch.append(self.pending.get(timeout=rem))
+                    t_dead = min(t_start + 0.025, time.perf_counter() + 0.005)
                 except queue.Empty:
                     break
             if len(batch) == 1:

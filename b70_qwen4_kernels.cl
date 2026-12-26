@@ -470,6 +470,124 @@ __kernel void gr_apply_and_rmsnorm_f16_q8(
   }
 }
 
+// Climb 11B: Per-Stream GR RMSNorm -> FP16 + INT8 + [M, 4] FP32 scales (1 pass max trick, ZERO extra barrier!)
+// Grid: (4, M, 1), local: (32, 1, 1)
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void gr_rmsnorm_f16_i8s_batch(
+    __global const float *streams_m, __global const half *hc_norm_w,
+    __global half *normed_f16_m, __global char *normed_q8_m, __global float *normed_xsc_m)
+{
+  uint lane = get_local_id(0);
+  uint h    = get_group_id(0);
+  uint m    = get_group_id(1);
+  __global const float *sp = streams_m + (size_t)m * HC_DIM + h * H_DIM;
+  __global const half  *wp = hc_norm_w + h * H_DIM;
+  __global half        *op = normed_f16_m + (size_t)m * HC_DIM + h * H_DIM;
+  __global char        *oq = normed_q8_m  + (size_t)m * HC_DIM + h * H_DIM;
+  float ss = 0.0f, am = 0.0f;
+  for (uint i = lane * 4u; i < H_DIM; i += 128u) {
+    float4 v = vload4(0, sp + i);
+    float4 w = convert_float4(vload4(0, wp + i)) + (float4)(1.0f);
+    float4 vw = v * w;
+    ss += dot(v, v);
+    am = fmax(am, fmax(fmax(fabs(vw.x), fabs(vw.y)), fmax(fabs(vw.z), fabs(vw.w))));
+  }
+  float rstd = rsqrt(sg32_sum(ss) * (1.0f / 2048.0f) + 1e-6f);
+  float amax = sg32_max(am) * rstd;
+  float sc   = (amax > 1e-12f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+  float isc  = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+  if (lane == 0u) normed_xsc_m[(size_t)m * 4ul + h] = sc;
+  for (uint i = lane * 4u; i < H_DIM; i += 128u) {
+    float4 v = vload4(0, sp + i);
+    float4 w = convert_float4(vload4(0, wp + i)) + (float4)(1.0f);
+    float4 y = v * rstd * w;
+    vstore4(convert_half4(y), 0, op + i);
+    char4 q = (char4)(
+      (char)clamp((int)rint(y.x * isc), -127, 127),
+      (char)clamp((int)rint(y.y * isc), -127, 127),
+      (char)clamp((int)rint(y.z * isc), -127, 127),
+      (char)clamp((int)rint(y.w * isc), -127, 127));
+    vstore4(q, 0, oq + i);
+  }
+}
+
+
+// Climb 11B: Fused gr_apply + Per-Stream GR RMSNorm -> FP16 + INT8 + [M, 4] FP32 scales!
+// Grid: (4, M, 1), local: (32, 1, 1)
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void gr_apply_and_rmsnorm_f16_i8s(
+    __global float *streams_m, __global const float *y_m, __global const float *post4_m,
+    __global const half *hc_norm_w, __global half *normed_f16_m,
+    __global char *normed_q8_m, __global float *normed_xsc_m)
+{
+  uint lane = get_local_id(0);
+  uint h    = get_group_id(0);
+  uint m    = get_group_id(1);
+  float ph  = post4_m[(size_t)m * HC_M + h];
+  __global float *sp       = streams_m + (size_t)m * HC_DIM + h * H_DIM;
+  __global const float *yp = y_m       + (size_t)m * H_DIM;
+  __global const half  *wp = hc_norm_w + h * H_DIM;
+  float ss = 0.0f, am = 0.0f;
+  for (uint i = lane * 4u; i < H_DIM; i += 128u) {
+    float4 v = vload4(0, sp + i) + ph * vload4(0, yp + i);
+    vstore4(v, 0, sp + i);
+    float4 w = convert_float4(vload4(0, wp + i)) + (float4)(1.0f);
+    float4 vw = v * w;
+    ss += dot(v, v);
+    am = fmax(am, fmax(fmax(fabs(vw.x), fabs(vw.y)), fmax(fabs(vw.z), fabs(vw.w))));
+  }
+  float rstd = rsqrt(sg32_sum(ss) * (1.0f / 2048.0f) + 1e-6f);
+  float amax = sg32_max(am) * rstd;
+  float sc   = (amax > 1e-12f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+  float isc  = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+  if (lane == 0u) normed_xsc_m[(size_t)m * 4ul + h] = sc;
+  __global half *dst = normed_f16_m + (size_t)m * HC_DIM + h * H_DIM;
+  __global char *oq  = normed_q8_m  + (size_t)m * HC_DIM + h * H_DIM;
+  for (uint i = lane * 4u; i < H_DIM; i += 128u) {
+    float4 v = vload4(0, sp + i);
+    float4 w = convert_float4(vload4(0, wp + i)) + (float4)(1.0f);
+    float4 y = v * rstd * w;
+    vstore4(convert_half4(y), 0, dst + i);
+    char4 q = (char4)(
+      (char)clamp((int)rint(y.x * isc), -127, 127),
+      (char)clamp((int)rint(y.y * isc), -127, 127),
+      (char)clamp((int)rint(y.z * isc), -127, 127),
+      (char)clamp((int)rint(y.w * isc), -127, 127));
+    vstore4(q, 0, oq + i);
+  }
+}
+
+
+// Climb 11B: Fast 1-WG/row FP16 -> INT8 + FP32 scale quantizer (for Native INT8xINT8 DFlash2!)
+// Grid: (1, M, 1), local: (32, 1, 1)
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void quant_f16_to_i8_row(
+    __global const half *x_f16, __global char *x_i8, __global float *x_sc, int K_dim)
+{
+  uint lane = get_local_id(0);
+  uint m    = get_group_id(1);
+  __global const half *xp = x_f16 + (size_t)m * (size_t)K_dim;
+  __global char       *op = x_i8  + (size_t)m * (size_t)K_dim;
+  float am = 0.0f;
+  for (int i = (int)lane * 4; i < K_dim; i += 128) {
+    float4 v = convert_float4(vload4(0, xp + i));
+    am = fmax(am, fmax(fmax(fabs(v.x), fabs(v.y)), fmax(fabs(v.z), fabs(v.w))));
+  }
+  float amax = sg32_max(am);
+  float sc   = (amax > 1e-12f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+  float isc  = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+  if (lane == 0u) x_sc[m] = sc;
+  for (int i = (int)lane * 4; i < K_dim; i += 128) {
+    float4 v = convert_float4(vload4(0, xp + i)) * isc;
+    char4 q = (char4)(
+      (char)clamp((int)rint(v.x), -127, 127),
+      (char)clamp((int)rint(v.y), -127, 127),
+      (char)clamp((int)rint(v.z), -127, 127),
+      (char)clamp((int)rint(v.w), -127, 127));
+    vstore4(q, 0, op + i);
+  }
+}
+
 // Coalesced 4-col GR Up-Mix (HC_R=256 = 2 x 128 exact, NO tail branch!):
 // Grid: (2048/4 = 512, M, 1), local: (32, 1, 1)
 __attribute__((intel_reqd_sub_group_size(32)))
@@ -3445,4 +3563,458 @@ __kernel void df2_swa_attn_split_mblk(
   }
   vstore4(acc, lane, part_o + (((size_t)pid * 64ul + (size_t)m) * 16ul + (size_t)qh) * 128ul);
   if (lane == 0u) { part_ml[ml_off] = m_max; part_ml[ml_off + 1ul] = l_sum; }
+}
+
+// Climb 11B: Multi-Slot Short-Prompt Batched Prefill Write-Through Kernels (len_arr[ci] exact!)
+// Grid: (HC_DIM / 32, C, 1), local: (32, 1, 1)
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void ple_dilated_conv_add_mblk_wr(
+    __global const float *gated_m, __global const float *normed_c_m,
+    __global float *conv_pool, __global const half *conv_w,
+    __global float *streams_m, __global const int *slot_arr,
+    __global const int *len_arr, int B)
+{
+  uint ch = get_global_id(0);
+  uint ci = get_group_id(1);
+  if (ch >= HC_DIM) return;
+  int L = len_arr[ci];
+  if (L <= 0) return;
+  int sl = slot_arr[ci];
+  __global float *cs = conv_pool + (size_t)sl * (9ul * HC_DIM);
+  __global const half *w = conv_w + ch * 4u;
+  float w0 = (float)w[0], w1 = (float)w[1], w2 = (float)w[2], w3 = (float)w[3];
+  float s0 = cs[0u * HC_DIM + ch], s1 = cs[1u * HC_DIM + ch], s2 = cs[2u * HC_DIM + ch];
+  float s3 = cs[3u * HC_DIM + ch], s4 = cs[4u * HC_DIM + ch], s5 = cs[5u * HC_DIM + ch];
+  float s6 = cs[6u * HC_DIM + ch], s7 = cs[7u * HC_DIM + ch], s8 = cs[8u * HC_DIM + ch];
+  int m0 = (int)ci * B;
+  for (int t = 0; t < L; ++t) {
+    size_t idx = (size_t)(m0 + t) * HC_DIM + ch;
+    float x3 = normed_c_m[idx];
+    float y = s0 * w0 + s3 * w1 + s6 * w2 + x3 * w3;
+    streams_m[idx] += gated_m[idx] + y / (1.0f + exp(-y));
+    s0 = s1; s1 = s2; s2 = s3; s3 = s4; s4 = s5; s5 = s6; s6 = s7; s7 = s8; s8 = x3;
+  }
+  cs[0u * HC_DIM + ch] = s0; cs[1u * HC_DIM + ch] = s1; cs[2u * HC_DIM + ch] = s2;
+  cs[3u * HC_DIM + ch] = s3; cs[4u * HC_DIM + ch] = s4; cs[5u * HC_DIM + ch] = s5;
+  cs[6u * HC_DIM + ch] = s6; cs[7u * HC_DIM + ch] = s7; cs[8u * HC_DIM + ch] = s8;
+}
+
+// Grid: (65, C, 1), local: (32, 1, 1)
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void gdn_conv_silu_prenorm_mblk_wr(
+    __global const float *qkv_in_m, __global float *conv_pool,
+    __global const ushort *conv_w_bf16, __global float *qkv_out_m,
+    __global float *b_m, __global float *a_m,
+    __global const ushort *dt_bias, __global const ushort *a_log,
+    __global const int *slot_arr, __global const int *len_arr, int B)
+{
+  uint lane = get_local_id(0);
+  uint grp  = get_group_id(0);
+  uint ci   = get_group_id(1);
+  int L = len_arr[ci];
+  if (L <= 0) return;
+  int m0 = (int)ci * B;
+  if (grp == 64u) {
+    float dt_b = bf16_to_f32(dt_bias[lane]);
+    float ea   = exp(bf16_to_f32(a_log[lane]));
+    for (int t = 0; t < L; ++t) {
+      size_t idx = (size_t)(m0 + t) * GDN_VH + lane;
+      b_m[idx] = 1.0f / (1.0f + exp(-b_m[idx]));
+      float av = a_m[idx] + dt_b;
+      float sp = (av > 20.0f) ? av : log(1.0f + exp(av));
+      a_m[idx] = exp(-sp * ea);
+    }
+    return;
+  }
+  int sl = slot_arr[ci];
+  __global float *cs = conv_pool + (size_t)sl * (3ul * GDN_QKV);
+  uint c0 = grp * 128u + lane * 4u;
+  float4 s0 = vload4(0, cs + 0u * GDN_QKV + c0);
+  float4 s1 = vload4(0, cs + 1u * GDN_QKV + c0);
+  float4 s2 = vload4(0, cs + 2u * GDN_QKV + c0);
+  float4 w0, w1, w2, w3;
+  {
+    __global const ushort *wp = conv_w_bf16 + c0 * 4u;
+    w0 = (float4)(bf16_to_f32(wp[0]),  bf16_to_f32(wp[4]),  bf16_to_f32(wp[8]),  bf16_to_f32(wp[12]));
+    w1 = (float4)(bf16_to_f32(wp[1]),  bf16_to_f32(wp[5]),  bf16_to_f32(wp[9]),  bf16_to_f32(wp[13]));
+    w2 = (float4)(bf16_to_f32(wp[2]),  bf16_to_f32(wp[6]),  bf16_to_f32(wp[10]), bf16_to_f32(wp[14]));
+    w3 = (float4)(bf16_to_f32(wp[3]),  bf16_to_f32(wp[7]),  bf16_to_f32(wp[11]), bf16_to_f32(wp[15]));
+  }
+  for (int t = 0; t < L; ++t) {
+    size_t idx = (size_t)(m0 + t) * GDN_QKV + c0;
+    float4 s3 = vload4(0, qkv_in_m + idx);
+    float4 y  = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
+    y = y / ((float4)(1.0f) + exp(-y));
+    if (grp < 32u) {
+      float inv = rsqrt(sg32_sum(dot(y, y)) + 1e-6f);
+      y *= inv;
+    }
+    vstore4(y, 0, qkv_out_m + idx);
+    s0 = s1; s1 = s2; s2 = s3;
+  }
+  vstore4(s0, 0, cs + 0u * GDN_QKV + c0);
+  vstore4(s1, 0, cs + 1u * GDN_QKV + c0);
+  vstore4(s2, 0, cs + 2u * GDN_QKV + c0);
+}
+
+// Gather last real token's streams[ci * B + (len_arr[ci] - 1)] -> out_streams[ci] (ci=0..C-1)
+// Grid: (HC_DIM / 128, C, 1), local: (32, 1, 1)
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void gather_last_streams_mblk(
+    __global const float *streams_m, __global float *out_streams,
+    __global const int *len_arr, int B)
+{
+  uint lane = get_local_id(0);
+  uint blk  = get_group_id(0);
+  uint ci   = get_group_id(1);
+  int m_src = (int)ci * B + (len_arr[ci] - 1);
+  uint off  = blk * 128u + lane * 4u;
+  vstore4(vload4(0, streams_m + (size_t)m_src * HC_DIM + off), 0, out_streams + (size_t)ci * HC_DIM + off);
+}
+
+// ============================================================================
+// 13. Climb 11C: Fused INT8 Activation Quantization for DFlash2 Native INT8 XMX!
+//     Eliminates ALL 33 separate quant_f16_to_i8_row dispatches & 33 barriers!
+// ============================================================================
+
+// 13a. Fused DFlash2 Plain RMSNorm -> FP16 + INT8 + [M] FP32 scale (2-pass max trick!)
+//      Grid: (1, M, 1), local: (32, 1, 1)
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void df2_rmsnorm_f16_i8(
+    __global const void *x_in, __global const half *w_f16,
+    __global half *y_f16, __global char *y_i8, __global float *y_xsc,
+    __global float *res_copy_out, int x_is_f32)
+{
+  uint lane = get_local_id(0);
+  uint m    = get_group_id(1);
+  float ss = 0.0f, am = 0.0f;
+  if (x_is_f32) {
+    __global const float *xp = (__global const float *)x_in + (size_t)m * H_DIM;
+    for (uint i = lane * 4u; i < H_DIM; i += 128u) {
+      float4 v = vload4(0, xp + i);
+      float4 w = convert_float4(vload4(0, w_f16 + i));
+      ss += dot(v, v);
+      float4 vw = fabs(v * w);
+      am = fmax(am, fmax(fmax(vw.x, vw.y), fmax(vw.z, vw.w)));
+    }
+    float rstd = rsqrt(sg32_sum(ss) * (1.0f / 2048.0f) + 1e-6f);
+    float amax = sg32_max(am) * rstd;
+    float sc   = (amax > 1e-12f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+    float isc  = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+    if (lane == 0u) y_xsc[m] = sc;
+    __global half *dst = y_f16 + (size_t)m * H_DIM;
+    __global char *oq  = y_i8  + (size_t)m * H_DIM;
+    for (uint i = lane * 4u; i < H_DIM; i += 128u) {
+      float4 v = vload4(0, xp + i);
+      float4 w = convert_float4(vload4(0, w_f16 + i));
+      float4 y = v * rstd * w;
+      if (y_f16 != 0) vstore4(convert_half4(y), 0, dst + i);
+      char4 q = (char4)(
+        (char)clamp((int)rint(y.x * isc), -127, 127),
+        (char)clamp((int)rint(y.y * isc), -127, 127),
+        (char)clamp((int)rint(y.z * isc), -127, 127),
+        (char)clamp((int)rint(y.w * isc), -127, 127));
+      vstore4(q, 0, oq + i);
+    }
+  } else {
+    __global const half *xp = (__global const half *)x_in + (size_t)m * H_DIM;
+    for (uint i = lane * 4u; i < H_DIM; i += 128u) {
+      float4 v = convert_float4(vload4(0, xp + i));
+      if (res_copy_out != 0) vstore4(v, 0, res_copy_out + (size_t)m * H_DIM + i);
+      float4 w = convert_float4(vload4(0, w_f16 + i));
+      ss += dot(v, v);
+      float4 vw = fabs(v * w);
+      am = fmax(am, fmax(fmax(vw.x, vw.y), fmax(vw.z, vw.w)));
+    }
+    float rstd = rsqrt(sg32_sum(ss) * (1.0f / 2048.0f) + 1e-6f);
+    float amax = sg32_max(am) * rstd;
+    float sc   = (amax > 1e-12f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+    float isc  = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+    if (lane == 0u) y_xsc[m] = sc;
+    __global half *dst = y_f16 + (size_t)m * H_DIM;
+    __global char *oq  = y_i8  + (size_t)m * H_DIM;
+    for (uint i = lane * 4u; i < H_DIM; i += 128u) {
+      float4 v = convert_float4(vload4(0, xp + i));
+      float4 w = convert_float4(vload4(0, w_f16 + i));
+      float4 y = v * rstd * w;
+      if (y_f16 != 0) vstore4(convert_half4(y), 0, dst + i);
+      char4 q = (char4)(
+        (char)clamp((int)rint(y.x * isc), -127, 127),
+        (char)clamp((int)rint(y.y * isc), -127, 127),
+        (char)clamp((int)rint(y.z * isc), -127, 127),
+        (char)clamp((int)rint(y.w * isc), -127, 127));
+      vstore4(q, 0, oq + i);
+    }
+  }
+}
+
+// 13b. Fused Compact Mask-Only DFlash2 Final RMSNorm -> FP16 (lm_head) + INT8 (sel_hproj)!
+//      Grid: (1, C * (B - 1), 1), local: (32, 1, 1)
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void df2_rmsnorm_compact_mblk_i8(
+    __global const float *x_in, __global const half *w_f16,
+    __global half *y_f16, __global char *y_i8, __global float *y_xsc, int B)
+{
+  uint lane  = get_local_id(0);
+  uint m_out = get_group_id(1);
+  int K_d = B - 1;
+  int ci  = (int)m_out / K_d;
+  int k   = (int)m_out - ci * K_d;
+  int m_in = ci * B + 1 + k;
+  __global const float *xp = x_in + (size_t)m_in * H_DIM;
+  float ss = 0.0f, am = 0.0f;
+  for (uint i = lane * 4u; i < H_DIM; i += 128u) {
+    float4 v = vload4(0, xp + i);
+    float4 w = convert_float4(vload4(0, w_f16 + i));
+    ss += dot(v, v);
+    float4 vw = fabs(v * w);
+    am = fmax(am, fmax(fmax(vw.x, vw.y), fmax(vw.z, vw.w)));
+  }
+  float rstd = rsqrt(sg32_sum(ss) * (1.0f / 2048.0f) + 1e-6f);
+  float amax = sg32_max(am) * rstd;
+  float sc   = (amax > 1e-12f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+  float isc  = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+  if (lane == 0u) y_xsc[m_out] = sc;
+  __global half *dst = y_f16 + (size_t)m_out * H_DIM;
+  __global char *oq  = y_i8  + (size_t)m_out * H_DIM;
+  for (uint i = lane * 4u; i < H_DIM; i += 128u) {
+    float4 v = vload4(0, xp + i);
+    float4 w = convert_float4(vload4(0, w_f16 + i));
+    float4 y = v * rstd * w;
+    vstore4(convert_half4(y), 0, dst + i);
+    char4 q = (char4)(
+      (char)clamp((int)rint(y.x * isc), -127, 127),
+      (char)clamp((int)rint(y.y * isc), -127, 127),
+      (char)clamp((int)rint(y.z * isc), -127, 127),
+      (char)clamp((int)rint(y.w * isc), -127, 127));
+    vstore4(q, 0, oq + i);
+  }
+}
+
+
+// 13c. Fused DFlash2 Prepare Conv (side=0, FP16 input) -> FP16 + INT8 + [M] FP32 scale!
+//      Grid: (1, M, 1), local: (32, 1, 1)
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void df2_grouped_conv_i8(
+    __global const half *x_in, __global const float *coef, __global const half *base_k,
+    __global half *y_f16, __global char *y_i8, __global float *y_xsc, int block_size)
+{
+  uint lane = get_local_id(0);
+  uint m    = get_group_id(1);
+  uint pos  = m % (uint)block_size;
+  size_t cbase = (size_t)m * 512ul;
+  __global const half *x0 = x_in + (size_t)m * H_DIM;
+  __global const half *x1 = (pos > 0u) ? (x_in + (size_t)(m - 1u) * H_DIM) : x0;
+  __global half *dst = y_f16 + (size_t)m * H_DIM;
+  float am = 0.0f;
+  for (uint i = lane * 4u; i < H_DIM; i += 128u) {
+    uint g = i >> 4;
+    float4 w0 = convert_float4(vload4(0, base_k + i)) + (float4)(coef[cbase + g]);
+    float4 out = w0 * convert_float4(vload4(0, x0 + i));
+    if (pos > 0u) {
+      float4 w1 = convert_float4(vload4(0, base_k + H_DIM + i)) + (float4)(coef[cbase + 128ul + g]);
+      out += w1 * convert_float4(vload4(0, x1 + i));
+    }
+    out = clamp(out, (float4)(-65504.0f), (float4)(65504.0f));
+    vstore4(convert_half4(out), 0, dst + i);
+    float4 av = fabs(out);
+    am = fmax(am, fmax(fmax(av.x, av.y), fmax(av.z, av.w)));
+  }
+  float amax = sg32_max(am);
+  float sc   = (amax > 1e-12f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+  float isc  = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+  if (lane == 0u) y_xsc[m] = sc;
+  __global char *oq = y_i8 + (size_t)m * H_DIM;
+  for (uint i = lane * 4u; i < H_DIM; i += 128u) {
+    float4 y = convert_float4(vload4(0, dst + i));
+    char4 q = (char4)(
+      (char)clamp((int)rint(y.x * isc), -127, 127),
+      (char)clamp((int)rint(y.y * isc), -127, 127),
+      (char)clamp((int)rint(y.z * isc), -127, 127),
+      (char)clamp((int)rint(y.w * isc), -127, 127));
+    vstore4(q, 0, oq + i);
+  }
+}
+
+
+// 13d. Fused DFlash2 SWA Split-KV Combine -> FP16 + INT8 + [M] FP32 scale!
+//      Grid: (1, M, 1), local: (32, 1, 1)
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void df2_swa_attn_combine_i8(
+    __global const float *part_o, __global const float *part_ml,
+    __global half *o_f16, __global char *o_i8, __global float *o_xsc, int P_kv)
+{
+  uint lane = get_local_id(0);
+  uint l    = get_group_id(1);
+  __global half *dst = o_f16 + (size_t)l * H_DIM;
+  float am = 0.0f;
+  for (uint qh = 0u; qh < 16u; ++qh) {
+    float m_max = -1e30f;
+    for (int p = 0; p < P_kv; ++p) {
+      size_t idx = (((size_t)p * 64ul + (size_t)l) * 16ul + (size_t)qh) * 2ul;
+      if (part_ml[idx + 1ul] > 0.0f) m_max = fmax(m_max, part_ml[idx]);
+    }
+    float4 acc = (float4)(0.0f);
+    float l_tot = 0.0f;
+    for (int p = 0; p < P_kv; ++p) {
+      size_t idx = (((size_t)p * 64ul + (size_t)l) * 16ul + (size_t)qh) * 2ul;
+      float lp = part_ml[idx + 1ul];
+      if (lp > 0.0f) {
+        float w = native_exp2(part_ml[idx] - m_max);
+        l_tot += w * lp;
+        acc = fma((float4)(w), vload4(lane, part_o + (((size_t)p * 64ul + (size_t)l) * 16ul + (size_t)qh) * 128ul), acc);
+      }
+    }
+    float4 y = acc * (1.0f / fmax(l_tot, 1e-20f));
+    vstore4(convert_half4(y), lane, dst + (size_t)qh * 128ul);
+    float4 av = fabs(y);
+    am = fmax(am, fmax(fmax(av.x, av.y), fmax(av.z, av.w)));
+  }
+  float amax = sg32_max(am);
+  float sc   = (amax > 1e-12f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+  float isc  = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+  if (lane == 0u) o_xsc[l] = sc;
+  __global char *oq = o_i8 + (size_t)l * H_DIM;
+  for (uint i = lane * 4u; i < H_DIM; i += 128u) {
+    float4 y = convert_float4(vload4(0, dst + i));
+    char4 q = (char4)(
+      (char)clamp((int)rint(y.x * isc), -127, 127),
+      (char)clamp((int)rint(y.y * isc), -127, 127),
+      (char)clamp((int)rint(y.z * isc), -127, 127),
+      (char)clamp((int)rint(y.w * isc), -127, 127));
+    vstore4(q, 0, oq + i);
+  }
+}
+
+
+// 13e. Fused DFlash2 Dense SwiGLU (FF=6144) -> FP16 + INT8 + [M] FP32 scale!
+//      Grid: (1, M, 1), local: (32, 1, 1)
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void df2_swiglu_i8(
+    __global const float *gate, __global const float *up,
+    __global half *out_f16, __global char *out_i8, __global float *out_xsc, int FF)
+{
+  uint lane = get_local_id(0);
+  uint m    = get_group_id(1);
+  __global const float *gp = gate + (size_t)m * (size_t)FF;
+  __global const float *up_p = up + (size_t)m * (size_t)FF;
+  __global half *dst = out_f16 + (size_t)m * (size_t)FF;
+  float am = 0.0f;
+  for (uint i = lane * 4u; i < (uint)FF; i += 128u) {
+    float4 g = vload4(0, gp + i);
+    float4 u = vload4(0, up_p + i);
+    float4 sg = clamp((g / ((float4)(1.0f) + native_exp(-g))) * u, (float4)(-65504.0f), (float4)(65504.0f));
+    vstore4(convert_half4(sg), 0, dst + i);
+    float4 av = fabs(sg);
+    am = fmax(am, fmax(fmax(av.x, av.y), fmax(av.z, av.w)));
+  }
+  float amax = sg32_max(am);
+  float sc   = (amax > 1e-12f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+  float isc  = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+  if (lane == 0u) out_xsc[m] = sc;
+  __global char *oq = out_i8 + (size_t)m * (size_t)FF;
+  for (uint i = lane * 4u; i < (uint)FF; i += 128u) {
+    float4 y = convert_float4(vload4(0, dst + i));
+    char4 q = (char4)(
+      (char)clamp((int)rint(y.x * isc), -127, 127),
+      (char)clamp((int)rint(y.y * isc), -127, 127),
+      (char)clamp((int)rint(y.z * isc), -127, 127),
+      (char)clamp((int)rint(y.w * isc), -127, 127));
+    vstore4(q, 0, oq + i);
+  }
+}
+
+
+// 13f. Climb 12A: Fast 32-lane Subgroup HC Down+Inject Reduce + SiLU -> INT8 + FP32 scale!
+//      Replaces 1-thread EsimdReduceSiluI8Inj (32x more SIMD lanes, 0 barriers inside subgroup!)
+//      Grid: (1, M, 1), local: (32, 1, 1)
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void gr_red_silu_i8_inj(
+    __global const float *part, __global const float *part_inj,
+    __global char *Y_i8, __global float *Y_xsc, __global float *Y_inj,
+    int M, int P_split, float scale)
+{
+  uint lane = get_local_id(0);
+  uint m    = get_group_id(1);
+  if ((int)m >= M) return;
+  // Each of 32 lanes owns 8 contiguous channels [lane*8 .. lane*8+7] of 256!
+  float4 a0 = (float4)(0.0f), a1 = (float4)(0.0f);
+  uint off = lane * 8u;
+  for (int p = 0; p < P_split; ++p) {
+    __global const float *src = part + ((size_t)p * (size_t)M + (size_t)m) * 256ul + off;
+    a0 += vload4(0, src);
+    a1 += vload4(0, src + 4u);
+  }
+  a0 *= scale; a1 *= scale;
+  a0 = a0 / ((float4)(1.0f) + native_exp(-a0));
+  a1 = a1 / ((float4)(1.0f) + native_exp(-a1));
+  float4 av0 = fabs(a0), av1 = fabs(a1);
+  float am = fmax(fmax(fmax(av0.x, av0.y), fmax(av0.z, av0.w)),
+                  fmax(fmax(av1.x, av1.y), fmax(av1.z, av1.w)));
+  float amax = sg32_max(am);
+  float sc   = (amax > 1e-12f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+  float isc  = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+  if (lane == 0u) Y_xsc[m] = sc;
+  __global char *dst = Y_i8 + (size_t)m * 256ul + off;
+  char4 q0 = (char4)(
+    (char)clamp((int)rint(a0.x * isc), -127, 127),
+    (char)clamp((int)rint(a0.y * isc), -127, 127),
+    (char)clamp((int)rint(a0.z * isc), -127, 127),
+    (char)clamp((int)rint(a0.w * isc), -127, 127));
+  char4 q1 = (char4)(
+    (char)clamp((int)rint(a1.x * isc), -127, 127),
+    (char)clamp((int)rint(a1.y * isc), -127, 127),
+    (char)clamp((int)rint(a1.z * isc), -127, 127),
+    (char)clamp((int)rint(a1.w * isc), -127, 127));
+  vstore4(q0, 0, dst);
+  vstore4(q1, 0, dst + 4u);
+  if (Y_inj != 0 && lane < 4u) {
+    float si = 0.0f;
+    for (int p = 0; p < P_split; ++p)
+      si += part_inj[((size_t)p * (size_t)M + (size_t)m) * 4ul + lane];
+    si *= scale;
+    Y_inj[(size_t)m * 4ul + lane] = 2.0f / (1.0f + native_exp(-si));
+  }
+}
+
+// 13g. Climb 12A: FUSED LM-Head Split-K Reduce + FWHT-128 + svh + TopK32 Stage-1!
+//      Eliminates writing & reading 24-32 MiB d_logits + 1 barrier TWICE per round (100% lossless!)
+//      Grid: (32, M, 1), local: (32, 1, 1) -> 1024 lanes/token x 3 cands = 3072 -> existing topk32_stage2_batch!
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void lm_red_topk32_stage1(
+    __global const float *part, __global const half *svh,
+    __global float *cand_val, __global int *cand_idx,
+    int M, int vocab, int P_split)
+{
+  uint lane = get_local_id(0);
+  uint grp  = get_group_id(0);
+  uint m    = get_group_id(1);
+  if ((int)m >= M) return;
+  uint n_blks = (uint)vocab >> 7;
+  float v0 = -1e30f, v1 = -1e30f, v2 = -1e30f;
+  int   i0 = 0,      i1 = 0,      i2 = 0;
+  for (uint blk = grp; blk < n_blks; blk += 32u) {
+    uint off = blk * 128u + lane * 4u;
+    float4 acc = (float4)(0.0f);
+    for (int p = 0; p < P_split; ++p)
+      acc += vload4(0, part + ((size_t)p * (size_t)M + (size_t)m) * (size_t)vocab + off);
+    float4 sv = convert_float4(vload4(0, svh + off));
+    float4 y  = fwht128_sg32(acc, lane) * INV_H * sv;
+    float vals[4] = {y.x, y.y, y.z, y.w};
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      float v = vals[k];
+      if (v > v2) {
+        int id = (int)(off + (uint)k);
+        if (v > v0) { v2 = v1; i2 = i1; v1 = v0; i1 = i0; v0 = v; i0 = id; }
+        else if (v > v1) { v2 = v1; i2 = i1; v1 = v; i1 = id; }
+        else { v2 = v; i2 = id; }
+      }
+    }
+  }
+  uint gid = grp * 32u + lane;
+  size_t base = (size_t)m * 3072ul + (size_t)gid * 3ul;
+  cand_val[base + 0ul] = v0; cand_idx[base + 0ul] = i0;
+  cand_val[base + 1ul] = v1; cand_idx[base + 1ul] = i1;
+  cand_val[base + 2ul] = v2; cand_idx[base + 2ul] = i2;
 }

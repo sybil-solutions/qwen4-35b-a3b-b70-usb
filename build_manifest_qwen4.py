@@ -106,7 +106,8 @@ CL_KERNELS = [
     "copy_u4", "zero_u4", "copy_i32",
     "decode_embed_k6_batch", "init_streams_and_ple_sram", "init_streams_from_vram_f16",
     "f16_gemm_f16in_act_batch", "f16_gemm_f16in_act_b4",
-    "gr_rmsnorm_f16_batch", "gr_apply_and_rmsnorm_f16", "gr_rmsnorm_f16_q8_batch", "gr_apply_and_rmsnorm_f16_q8", "gr_up_mix_coal_b4", "gr_apply_batch",
+    "gr_rmsnorm_f16_batch", "gr_apply_and_rmsnorm_f16", "gr_rmsnorm_f16_q8_batch", "gr_apply_and_rmsnorm_f16_q8",
+    "gr_rmsnorm_f16_i8s_batch", "gr_apply_and_rmsnorm_f16_i8s", "quant_f16_to_i8_row", "gr_up_mix_coal_b4", "gr_apply_batch",
     "ple_gate_norm_batch", "ple_dilated_conv_add_batch", "ple_conv_replay_only", "ple_dilated_conv_add_multi",
     "gdn_conv_silu_batch", "gdn_conv_silu_pf", "gdn_conv_state_save", "gdn_pre_norm_ab_pf",
     "gdn_delta_norm_batch_fast", "gdn_rmsnorm_gate_batch",
@@ -136,6 +137,9 @@ CL_KERNELS = [
     "gdn_conv_replay_mblk", "gdn_delta_replay_mblk",
     "qsa_norm_rope_kv_q8_mblk", "qsa_causal_attn_q8_mblk_split",
     "df2_prepare_mblk_ids", "df2_qk_norm_rope_kv_mblk", "df2_swa_attn_split_mblk",
+    "ple_dilated_conv_add_mblk_wr", "gdn_conv_silu_prenorm_mblk_wr", "gather_last_streams_mblk",
+    "df2_rmsnorm_f16_i8", "df2_rmsnorm_compact_mblk_i8", "df2_grouped_conv_i8",
+    "df2_swa_attn_combine_i8", "df2_swiglu_i8", "gr_red_silu_i8_inj", "lm_red_topk32_stage1",
 ]
 
 ESIMD_KERNELS = [
@@ -163,6 +167,9 @@ ESIMD_KERNELS = [
     "EsimdQ8G128Gemm8x16Inj", "EsimdQ8G128Gemm16x16Inj", "EsimdQ8G128Gemm32x16Inj", "EsimdGrUpMixQ8G128_8x16Batched",
     "EsimdGdnDeltaPrefill4FastBf16", "EsimdGdnDeltaMblk4FastBf16", "EsimdGdnDeltaReplay4FastBf16", "EsimdGdnDeltaReplayMblk4FastBf16",
     "EsimdInt8G128Gemm8x16Inj", "EsimdInt8G128Gemm16x16Inj", "EsimdInt8G128Gemm32x16Inj", "EsimdGrUpMixInt8G128_8x16Batched",
+    "EsimdGdnDeltaMblk4FastBf16Wr", "EsimdReduceSiluI8Inj",
+    "EsimdInt82DGemm8x16Inj", "EsimdInt82DGemm16x16Inj", "EsimdInt82DGemm32x16Inj", "EsimdGrUpMixInt82D8x16Batched",
+    "EsimdInt82DGemm8x16", "EsimdInt82DGemm16x16", "EsimdInt82DGemm32x16",
 ]
 
 def main():

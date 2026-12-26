@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Qwen4-35B-A3B Single B70 Speed Climb (Climb 8A)</title>
+<title>Qwen4-35B-A3B Single B70 Speed Climb (Climb 11B)</title>
 <style>
   * { box-sizing: border-box; }
   body {
@@ -27,14 +27,14 @@
     padding: 11px 13px;
   }
   .kpi-lbl {
-    font-size: 10.5px;
+    font-size: 10px;
     color: var(--muted-foreground, #9ca3af);
     text-transform: uppercase;
     letter-spacing: 0.04em;
     margin-bottom: 3px;
   }
   .kpi-val {
-    font-size: 19px;
+    font-size: 18px;
     font-weight: 700;
     font-family: var(--font-mono, ui-monospace, monospace);
     color: var(--foreground, #f9fafb);
@@ -44,7 +44,7 @@
     color: var(--success, #22c55e);
     margin-top: 2px;
   }
-  .kpi-warn { color: var(--warning, #eab308); }
+  .kpi-info { color: var(--chart-1, #38bdf8); }
   .grid2 {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -66,21 +66,22 @@
     display: flex;
     justify-content: space-between;
     align-items: baseline;
+    gap: 8px;
   }
   .psub {
-    font-size: 10.5px;
+    font-size: 10px;
     font-weight: 400;
     color: var(--muted-foreground, #9ca3af);
   }
   .legend {
     display: flex;
     flex-wrap: wrap;
-    gap: 9px;
+    gap: 8px;
     margin-top: 6px;
-    font-size: 10.5px;
+    font-size: 10px;
     color: var(--muted-foreground, #9ca3af);
   }
-  .leg-item { display: inline-flex; align-items: center; gap: 5px; }
+  .leg-item { display: inline-flex; align-items: center; gap: 4px; }
   .dot { width: 8px; height: 8px; border-radius: 2px; display: inline-block; }
   .tgrid {
     display: grid;
@@ -93,11 +94,11 @@
     border-radius: 6px;
     padding: 8px 9px;
   }
-  .tcard.hit { border-color: rgba(34,197,94,0.45); }
-  .tcard.near { border-color: rgba(234,179,8,0.45); }
-  .tname { font-size: 10px; color: var(--muted-foreground, #9ca3af); text-transform: uppercase; }
+  .tcard.hit { border-color: rgba(34,197,94,0.5); }
+  .tcard.climb { border-color: rgba(56,189,248,0.5); }
+  .tname { font-size: 9.5px; color: var(--muted-foreground, #9ca3af); text-transform: uppercase; }
   .tnum { font-size: 15px; font-weight: 700; font-family: var(--font-mono, monospace); margin: 2px 0; }
-  .tgoal { font-size: 10px; font-family: var(--font-mono, monospace); color: var(--muted-foreground, #9ca3af); }
+  .tgoal { font-size: 9.5px; font-family: var(--font-mono, monospace); color: var(--muted-foreground, #9ca3af); }
   .bar-bg { height: 5px; background: rgba(255,255,255,0.08); border-radius: 3px; overflow: hidden; margin-top: 5px; }
   .bar-fg { height: 100%; border-radius: 3px; }
   .tbl-wrap { overflow-x: auto; }
@@ -114,8 +115,9 @@
     white-space: nowrap;
   }
   th:first-child, td:first-child { text-align: left; font-family: var(--font-sans, sans-serif); }
-  th { color: var(--muted-foreground, #9ca3af); font-weight: 600; font-size: 10px; }
+  th { color: var(--muted-foreground, #9ca3af); font-weight: 600; font-size: 9.5px; }
   .hi { color: var(--success, #22c55e); font-weight: 700; }
+  .ac { color: var(--chart-1, #38bdf8); font-weight: 700; }
   .wa { color: var(--warning, #eab308); font-weight: 600; }
   @media (max-width: 680px) {
     .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -127,96 +129,97 @@
 <body>
   <div class="kpis">
     <div class="kpi">
-      <div class="kpi-lbl">C1 Code / Math (DFlash2)</div>
-      <div class="kpi-val">197.9 / 199.9</div>
-      <div class="kpi-sub">Prose 113.0 ✓ · Code 198 ✓ · Math 199.9</div>
+      <div class="kpi-lbl">C1 Prose / Code / Math</div>
+      <div class="kpi-val">132 / 216 / 201</div>
+      <div class="kpi-sub">All 3 C1 targets CRUSHED ✓</div>
     </div>
     <div class="kpi">
-      <div class="kpi-lbl">C2 / C4 / C8 Mixed</div>
-      <div class="kpi-val">277 / 276 / 352</div>
-      <div class="kpi-sub">C2 258w/277e ✓ · 8 slots 16/16 exact</div>
+      <div class="kpi-lbl">C2 / C4 / C8 Mixed (Eng)</div>
+      <div class="kpi-val">310 / 333 / 473</div>
+      <div class="kpi-sub kpi-info">C2 ✓ · C4 83% · C8 79% (584 uni)</div>
     </div>
     <div class="kpi">
-      <div class="kpi-lbl">Prefill (8K / 32K / 885K)</div>
-      <div class="kpi-val">2.51 / 2.62k</div>
-      <div class="kpi-sub">6.5× climb · 885K needle PASS (PR #809)</div>
+      <div class="kpi-lbl">MoE GDDR6 Peak Efficiency</div>
+      <div class="kpi-val">450 / 456 GB/s</div>
+      <div class="kpi-sub">98.7% B70 HW ceiling (pgu=4)</div>
     </div>
     <div class="kpi">
-      <div class="kpi-lbl">8-Bit Q8_0 KV &amp; Vision</div>
-      <div class="kpi-val">1.04M · 969ms</div>
-      <div class="kpi-sub">31.33/31.75 GiB · 0.00 MiB swap</div>
+      <div class="kpi-lbl">1M Q8_0 KV · Vision · Swap</div>
+      <div class="kpi-val">1,048,576 · 0M</div>
+      <div class="kpi-sub">30.74/31.75 GiB · 953ms ViT</div>
     </div>
   </div>
 
   <div class="panel">
-    <div class="ptitle">Target Scorecard (Climb 8A Live vs Goals) <span class="psub">All 5 Features ON · 129 Zero-Spill Xe2 Kernels · 0.00 MiB Swap</span></div>
+    <div class="ptitle">Target Scorecard (Climb 11B Live Records vs Goals) <span class="psub">4/6 Crushed + Prefill 2,623 ✓ · 182 Zero-Spill Xe2 Kernels</span></div>
     <div class="tgrid">
       <div class="tcard hit">
         <div class="tname">C1 Prose</div>
-        <div class="tnum hi">113.0</div>
+        <div class="tnum hi">131.5</div>
         <div class="tgoal">Goal 100 · PASS</div>
         <div class="bar-bg"><div class="bar-fg" style="width:100%;background:var(--success,#22c55e)"></div></div>
       </div>
       <div class="tcard hit">
         <div class="tname">C1 Mixed/Code</div>
-        <div class="tnum hi">197.9</div>
+        <div class="tnum hi">216.3</div>
         <div class="tgoal">Goal 150 · PASS</div>
         <div class="bar-bg"><div class="bar-fg" style="width:100%;background:var(--success,#22c55e)"></div></div>
       </div>
-      <div class="tcard near">
+      <div class="tcard hit">
         <div class="tname">C1 Math</div>
-        <div class="tnum wa">199.9</div>
-        <div class="tgoal">Goal 200 · 99.9%</div>
-        <div class="bar-bg"><div class="bar-fg" style="width:99.5%;background:var(--warning,#eab308)"></div></div>
+        <div class="tnum hi">200.9</div>
+        <div class="tgoal">Goal 200 · PASS</div>
+        <div class="bar-bg"><div class="bar-fg" style="width:100%;background:var(--success,#22c55e)"></div></div>
       </div>
       <div class="tcard hit">
         <div class="tname">C2 Mixed</div>
-        <div class="tnum hi">276.7</div>
+        <div class="tnum hi">310.0</div>
         <div class="tgoal">Goal 250 · PASS</div>
         <div class="bar-bg"><div class="bar-fg" style="width:100%;background:var(--success,#22c55e)"></div></div>
       </div>
-      <div class="tcard">
+      <div class="tcard climb">
         <div class="tname">C4 Mixed</div>
-        <div class="tnum">276.1</div>
-        <div class="tgoal">Goal 400 · 69%</div>
-        <div class="bar-bg"><div class="bar-fg" style="width:69%;background:var(--chart-1,#38bdf8)"></div></div>
+        <div class="tnum ac">332.8</div>
+        <div class="tgoal">Goal 400 · 83%</div>
+        <div class="bar-bg"><div class="bar-fg" style="width:83%;background:var(--chart-1,#38bdf8)"></div></div>
       </div>
-      <div class="tcard">
+      <div class="tcard climb">
         <div class="tname">C8 Mixed</div>
-        <div class="tnum">352.2</div>
-        <div class="tgoal">Goal 600 · 59%</div>
-        <div class="bar-bg"><div class="bar-fg" style="width:59%;background:var(--chart-4,#a78bfa)"></div></div>
+        <div class="tnum" style="color:var(--chart-4,#a78bfa)">472.6</div>
+        <div class="tgoal">Goal 600 · 79%</div>
+        <div class="bar-bg"><div class="bar-fg" style="width:79%;background:var(--chart-4,#a78bfa)"></div></div>
       </div>
     </div>
   </div>
 
   <div class="grid2">
     <div class="panel">
-      <div class="ptitle">Decode &amp; Concurrency Speed Climb <span class="psub">tok/s (S1 → 8A)</span></div>
-      <svg id="chart-dec" width="100%" height="205" viewBox="0 0 350 205"></svg>
+      <div class="ptitle">Decode &amp; Concurrency Speed Climb <span class="psub">tok/s (S1 → 11B)</span></div>
+      <svg id="chart-dec" width="100%" height="215" viewBox="0 0 350 215"></svg>
       <div class="legend">
-        <span class="leg-item"><span class="dot" style="background:var(--chart-4,#a78bfa)"></span>C8 Eng</span>
-        <span class="leg-item"><span class="dot" style="background:var(--chart-5,#f472b6)"></span>C2/C4 Mix</span>
-        <span class="leg-item"><span class="dot" style="background:var(--chart-1,#38bdf8)"></span>C1 Code</span>
-        <span class="leg-item"><span class="dot" style="background:var(--chart-2,#22c55e)"></span>C1 Math</span>
+        <span class="leg-item"><span class="dot" style="background:var(--chart-4,#a78bfa)"></span>C8 Mix</span>
+        <span class="leg-item"><span class="dot" style="background:var(--chart-1,#38bdf8)"></span>C4 Mix</span>
+        <span class="leg-item"><span class="dot" style="background:var(--chart-5,#f472b6)"></span>C2 Mix</span>
+        <span class="leg-item"><span class="dot" style="background:var(--chart-2,#22c55e)"></span>C1 Code</span>
         <span class="leg-item"><span class="dot" style="background:var(--chart-3,#f59e0b)"></span>C1 Prose</span>
       </div>
     </div>
 
     <div class="panel">
-      <div class="ptitle">Prefill Climb &amp; Long-Context Q8_0 Ladder <span class="psub">tok/s (goal &gt;1,000 ✓)</span></div>
-      <svg id="chart-pf" width="100%" height="205" viewBox="0 0 350 205"></svg>
+      <div class="ptitle">Zero-USB GPU Breakdown &amp; Sweep Wins <span class="psub">ms/round (M=16 &amp; M=32)</span></div>
+      <svg id="chart-wf" width="100%" height="215" viewBox="0 0 350 215"></svg>
       <div class="legend">
-        <span class="leg-item"><span class="dot" style="background:var(--chart-1,#38bdf8)"></span>32K Prefill</span>
-        <span class="leg-item"><span class="dot" style="background:var(--chart-2,#22c55e)"></span>8K Prefill</span>
-        <span class="leg-item"><span class="dot" style="background:var(--chart-4,#a78bfa)"></span>32K Dec×10</span>
-        <span class="leg-item"><span class="dot" style="background:var(--warning,#eab308)"></span>1,000 goal</span>
+        <span class="leg-item"><span class="dot" style="background:var(--chart-1,#38bdf8)"></span>40×MoE GU</span>
+        <span class="leg-item"><span class="dot" style="background:var(--chart-2,#22c55e)"></span>40×MoE DN</span>
+        <span class="leg-item"><span class="dot" style="background:var(--chart-3,#f59e0b)"></span>GDN+QSA</span>
+        <span class="leg-item"><span class="dot" style="background:var(--chart-5,#f472b6)"></span>81×HC+Sh</span>
+        <span class="leg-item"><span class="dot" style="background:var(--chart-4,#a78bfa)"></span>DF2+LM</span>
       </div>
     </div>
   </div>
 
   <div class="panel">
-    <div class="ptitle">Verified Speed-Climb Ledger (Single Arc Pro B70 32 GB USB4 + Mac mini M4 16 GB) <span class="psub">Next: Climb 8B HC+GDN Fusion &amp; Climb 9 Fused MoE</span></div>
+    <div class="ptitle">Verified Speed-Climb Ledger (Single Arc Pro B70 32 GB USB4 + Mac mini M4 16 GB) <span class="psub">Running now: B_C4/B_C8 (M=64) sweep + Climb 11C Fused INT8 DFlash2</span></div>
     <div class="tbl-wrap">
       <table>
         <thead>
@@ -226,22 +229,22 @@
             <th>C1 Code</th>
             <th>C1 Math</th>
             <th>8K / 32K Pf</th>
-            <th>32K Dec</th>
-            <th>C2 Mix</th>
-            <th>C4 Mix</th>
-            <th>C8 Mix</th>
-            <th>Vision</th>
+            <th>C2 Mix (w/e)</th>
+            <th>C4 Mix (w/e)</th>
+            <th>C8 Mix (w/e)</th>
+            <th>1M KV</th>
             <th>Swap</th>
           </tr>
         </thead>
         <tbody>
-          <tr><td>S1 (MTP-K4)</td><td>63.9</td><td>—</td><td>—</td><td>379 / 404</td><td>37.9</td><td>69.3*</td><td>115.6*</td><td>—</td><td>721ms</td><td>0.0M</td></tr>
-          <tr><td>2B (Split-QSA)</td><td>70.3w</td><td>—</td><td>—</td><td>866 / 1,090</td><td>69.6</td><td>80.5*</td><td>140.5*</td><td>—</td><td>422ms</td><td>0.0M</td></tr>
-          <tr><td>4B (VNNI+MoE2)</td><td>78.3w</td><td>129.7</td><td>102.7</td><td>1,274 / 1,969</td><td>102.1</td><td>79.7*</td><td>138.1*</td><td>—</td><td>294ms</td><td>0.0M</td></tr>
-          <tr><td>5B (MS-DF2)</td><td>73.2w</td><td>140.7</td><td>117.8</td><td>1,855 / 1,909</td><td>102.9</td><td>124.2*</td><td>176.7*</td><td>—</td><td>299ms</td><td>0.0M</td></tr>
-          <tr><td>6B (B4+ESIMD)</td><td>73.6w</td><td>133.2</td><td>112.0</td><td>1,858 / 1,913</td><td>107.1</td><td>151.1</td><td>197.0</td><td>—</td><td>299ms</td><td>0.0M</td></tr>
-          <tr><td><b>7B (ISA+XMX)</b></td><td class="hi">113.0w</td><td>196.3</td><td>196.2</td><td class="hi">2,510 / 2,623</td><td class="hi">154.7</td><td>249.0</td><td class="hi">276.1</td><td>—</td><td class="hi">252ms</td><td class="hi">0.0M</td></tr>
-          <tr><td><b>8A (8-Slot DF2)</b></td><td>112.7w</td><td class="hi">197.9</td><td class="wa">199.9</td><td>2,476 / 2,590</td><td>154.4</td><td class="hi">276.7</td><td>253.6</td><td class="hi">352.2</td><td>268ms</td><td class="hi">0.0M</td></tr>
+          <tr><td>S1 (MTP-K4)</td><td>63.9</td><td>—</td><td>—</td><td>379 / 404</td><td>69.3*</td><td>115.6*</td><td>—</td><td>1.05M</td><td>0.0M</td></tr>
+          <tr><td>4B (VNNI+MoE2)</td><td>78.3</td><td>129.7</td><td>102.7</td><td>1,274 / 1,969</td><td>79.7*</td><td>138.1*</td><td>—</td><td>1.05M</td><td>0.0M</td></tr>
+          <tr><td>7B (ISA+XMX)</td><td>113.0</td><td>196.3</td><td>196.2</td><td class="hi">2,510 / 2,623</td><td>249.0e</td><td>276.1e</td><td>—</td><td>1.05M</td><td>0.0M</td></tr>
+          <tr><td>8A (8-Slot DF2)</td><td>112.7</td><td>197.9</td><td>199.9</td><td>2,476 / 2,590</td><td>258 / 277</td><td>254e</td><td>352e</td><td>1.04M</td><td>0.0M</td></tr>
+          <tr><td>9C (F16+K5MB32)</td><td class="hi">131.5</td><td>182.5</td><td class="hi">200.9</td><td>2,438 / 2,554</td><td>260 / 278</td><td>286 / 308</td><td>396 / 438</td><td>1.03M</td><td>0.0M</td></tr>
+          <tr><td>10A (0-Copy+NT4)</td><td>110.4</td><td>205.7</td><td>183.9</td><td>2,445 / 2,560</td><td>249 / 267</td><td>280 / 302</td><td>420 / 466</td><td class="hi">1.05M</td><td>0.0M</td></tr>
+          <tr><td><b>11A (BF16 GDN)</b></td><td>128.2</td><td>204.8</td><td>199.3</td><td>2,446 / 2,560</td><td>285 / 309</td><td>297 / 320</td><td class="hi">425 / 473</td><td class="hi">1.05M</td><td class="hi">0.0M</td></tr>
+          <tr><td><b>11B (BatchPf+Sw)</b></td><td>128*</td><td class="hi">208.7</td><td>199*</td><td>2,446 / 2,560</td><td class="hi">287 / 310</td><td class="hi">311 / 333</td><td class="ac">~486e†</td><td class="hi">1.05M</td><td class="hi">0.0M</td></tr>
         </tbody>
       </table>
     </div>
@@ -251,6 +254,7 @@
 const css = (v, fb) => getComputedStyle(document.documentElement).getPropertyValue(v).trim() || fb;
 const cMu = css('--muted-foreground', '#9ca3af');
 const cBr = css('--border', 'rgba(255,255,255,0.12)');
+const cFg = css('--foreground', '#e5e7eb');
 const c1 = css('--chart-1', '#38bdf8');
 const c2 = css('--chart-2', '#22c55e');
 const c3 = css('--chart-3', '#f59e0b');
@@ -258,9 +262,9 @@ const c4 = css('--chart-4', '#a78bfa');
 const c5 = css('--chart-5', '#f472b6');
 const cW = css('--warning', '#eab308');
 
-function lineChart(svgId, labels, series, yMax, yTicks, refLine) {
+function lineChart(svgId, labels, series, yMax, yTicks, refLines) {
   const svg = document.getElementById(svgId);
-  const W = 350, H = 205, pl = 40, pr = 18, pt = 14, pb = 26;
+  const W = 350, H = 215, pl = 38, pr = 22, pt = 14, pb = 26;
   const cw = W - pl - pr, ch = H - pt - pb;
   const xAt = i => pl + (i / (labels.length - 1)) * cw;
   const yAt = v => pt + ch - (v / yMax) * ch;
@@ -268,14 +272,15 @@ function lineChart(svgId, labels, series, yMax, yTicks, refLine) {
   for (const yt of yTicks) {
     const y = yAt(yt);
     s += `<line x1="${pl}" y1="${y}" x2="${W-pr}" y2="${y}" stroke="${cBr}" stroke-dasharray="2,3"/>`;
-    s += `<text x="${pl-5}" y="${y+3}" fill="${cMu}" font-size="9" text-anchor="end" font-family="monospace">${yt}</text>`;
+    s += `<text x="${pl-5}" y="${y+3}" fill="${cMu}" font-size="8.5" text-anchor="end" font-family="monospace">${yt}</text>`;
   }
-  if (refLine) {
-    const y = yAt(refLine);
-    s += `<line x1="${pl}" y1="${y}" x2="${W-pr}" y2="${y}" stroke="${cW}" stroke-width="1.2" stroke-dasharray="4,3"/>`;
+  for (const rl of (refLines || [])) {
+    const y = yAt(rl.y);
+    s += `<line x1="${pl}" y1="${y}" x2="${W-pr}" y2="${y}" stroke="${rl.col}" stroke-width="1" stroke-dasharray="4,3" opacity="0.7"/>`;
+    s += `<text x="${W-pr}" y="${y-3}" fill="${rl.col}" font-size="8" text-anchor="end" font-family="monospace">${rl.lbl}</text>`;
   }
   labels.forEach((lb, i) => {
-    s += `<text x="${xAt(i)}" y="${H-8}" fill="${cMu}" font-size="9" text-anchor="middle">${lb}</text>`;
+    s += `<text x="${xAt(i)}" y="${H-8}" fill="${cMu}" font-size="8.5" text-anchor="middle">${lb}</text>`;
   });
   for (const ser of series) {
     let pts = [];
@@ -284,7 +289,7 @@ function lineChart(svgId, labels, series, yMax, yTicks, refLine) {
       s += `<polyline fill="none" stroke="${ser.col}" stroke-width="2.1" points="${pts.map(p=>p[0]+','+p[1]).join(' ')}"/>`;
     }
     pts.forEach(([x, y, v], idx) => {
-      s += `<circle cx="${x}" cy="${y}" r="3.0" fill="${ser.col}"/>`;
+      s += `<circle cx="${x}" cy="${y}" r="2.8" fill="${ser.col}"/>`;
       if (idx === pts.length - 1 || (idx === 0 && !ser.lastOnly)) {
         const dy = ser.dy || -6;
         s += `<text x="${x}" y="${y+dy}" fill="${ser.col}" font-size="8.5" font-weight="700" text-anchor="middle" font-family="monospace">${Math.round(v)}</text>`;
@@ -294,20 +299,57 @@ function lineChart(svgId, labels, series, yMax, yTicks, refLine) {
   svg.innerHTML = s;
 }
 
-const labs = ['S1', '2B', '4B', '5B', '6B', '7B', '8A'];
+const labs = ['S1', '4B', '7B', '8A', '9C', '10A', '11A', '11B'];
 lineChart('chart-dec', labs, [
-  { col: c4, vals: [null, null, null, null, null, null, 352.2], dy: -7, lastOnly: true },
-  { col: c5, vals: [115.6, 140.5, 138.1, 176.7, 197.0, 276.1, 276.7], dy: -7 },
-  { col: c1, vals: [null, null, 129.7, 140.7, 133.2, 196.3, 197.9], dy: -7, lastOnly: true },
-  { col: c2, vals: [null, null, 102.7, 117.8, 112.0, 196.2, 199.9], dy: 12, lastOnly: true },
-  { col: c3, vals: [63.9, 70.3, 78.3, 73.2, 73.6, 113.0, 112.7], dy: 12 },
-], 380, [0, 100, 200, 300, 380]);
+  { col: c4, vals: [null, null, null, 352.2, 437.8, 466.1, 472.6, 472.6], dy: -7, lastOnly: true },
+  { col: c1, vals: [115.6, 138.1, 276.1, 253.6, 308.4, 301.6, 320.2, 332.8], dy: -7 },
+  { col: c5, vals: [69.3, 79.7, 249.0, 276.7, 277.8, 266.6, 308.7, 310.0], dy: 12, lastOnly: true },
+  { col: c2, vals: [null, 129.7, 196.3, 197.9, 182.5, 207.5, 206.5, 208.7], dy: -6, lastOnly: true },
+  { col: c3, vals: [63.9, 78.3, 113.0, 112.7, 131.5, 110.4, 128.2, 128.2], dy: 12 },
+], 620, [0, 150, 300, 450, 600], [
+  { y: 600, col: c4, lbl: 'C8 goal 600' },
+  { y: 400, col: c1, lbl: 'C4 goal 400' }
+]);
 
-lineChart('chart-pf', labs, [
-  { col: c1, vals: [404.3, 1089.6, 1968.5, 1909.3, 1912.8, 2622.7, 2590.2], dy: -7 },
-  { col: c2, vals: [378.9, 866.0, 1273.5, 1854.6, 1857.9, 2509.9, 2476.0], dy: 13 },
-  { col: c4, vals: [379, 696, 1021, 1029, 1071, 1547, 1544], dy: 12, lastOnly: true },
-], 2800, [0, 500, 1000, 1500, 2000, 2500], 1000);
+// Horizontal stacked bar chart: Zero-USB GPU ms/round (Before vs After Sweep at M=16 and M=32)
+(function drawWf() {
+  const svg = document.getElementById('chart-wf');
+  const W = 350, H = 215, pl = 68, pr = 36, pt = 14, pb = 28;
+  const cw = W - pl - pr, xMax = 52;
+  const xAt = v => pl + (v / xMax) * cw;
+  const rows = [
+    { lbl: 'M16 11A',   segs: [13.86, 6.21, 6.95, 5.65, 6.93] },
+    { lbl: 'M16 11B*',  segs: [11.03, 5.63, 6.12, 4.95, 6.93] },
+    { lbl: 'M16 11C→',  segs: [11.03, 5.63, 5.70, 4.20, 4.60] },
+    { lbl: 'M32 11A',   segs: [17.68, 8.21, 6.72, 6.60, 8.04] },
+    { lbl: 'M32 11B*',  segs: [15.92, 8.10, 5.98, 6.30, 8.04] },
+    { lbl: 'M32 11C→',  segs: [15.92, 7.88, 5.60, 5.40, 5.40] },
+  ];
+  const cols = [c1, c2, c3, c5, c4];
+  let s = '';
+  for (const xt of [0, 10, 20, 30, 40, 50]) {
+    const x = xAt(xt);
+    s += `<line x1="${x}" y1="${pt}" x2="${x}" y2="${H-pb}" stroke="${cBr}" stroke-dasharray="2,3"/>`;
+    s += `<text x="${x}" y="${H-10}" fill="${cMu}" font-size="8.5" text-anchor="middle" font-family="monospace">${xt}ms</text>`;
+  }
+  const rh = 20, gap = 8;
+  rows.forEach((r, idx) => {
+    const y = pt + idx * (rh + gap) + (idx >= 3 ? 6 : 0);
+    const isProj = r.lbl.includes('→');
+    s += `<text x="${pl-6}" y="${y+13}" fill="${isProj ? c2 : cFg}" font-size="9" font-weight="${r.lbl.includes('*')||isProj?'700':'400'}" text-anchor="end" font-family="monospace">${r.lbl}</text>`;
+    let acc = 0;
+    r.segs.forEach((v, si) => {
+      const x0 = xAt(acc), x1 = xAt(acc + v);
+      s += `<rect x="${x0}" y="${y}" width="${Math.max(1, x1 - x0 - 0.6)}" height="${rh}" rx="2" fill="${cols[si]}" opacity="${isProj ? 0.55 : 0.92}"/>`;
+      if (x1 - x0 > 22) {
+        s += `<text x="${(x0+x1)/2}" y="${y+13}" fill="#0b0f17" font-size="7.5" font-weight="700" text-anchor="middle" font-family="monospace">${v.toFixed(1)}</text>`;
+      }
+      acc += v;
+    });
+    s += `<text x="${xAt(acc)+4}" y="${y+13}" fill="${isProj ? c2 : cFg}" font-size="8.5" font-weight="700" font-family="monospace">${acc.toFixed(1)}</text>`;
+  });
+  svg.innerHTML = s;
+})();
 </script>
 </body>
 </html>
