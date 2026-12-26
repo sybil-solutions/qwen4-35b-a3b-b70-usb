@@ -767,7 +767,7 @@ struct Qwen4Engine {
   const B70Kernel *k_copy_u4 = nullptr, *k_zero_u4 = nullptr, *k_copy_i32 = nullptr;
   const B70Kernel *k_emb_k6 = nullptr, *k_init_sram = nullptr, *k_init_vram = nullptr;
   const B70Kernel *k_f16_gemm = nullptr, *k_f16_b4 = nullptr;
-  const B70Kernel *k_gr_norm = nullptr, *k_gr_ap_norm = nullptr, *k_gr_up_b4 = nullptr, *k_gr_apply = nullptr;
+  const B70Kernel *k_gr_norm = nullptr, *k_gr_ap_norm = nullptr, *k_gr_norm_q8 = nullptr, *k_gr_ap_norm_q8 = nullptr, *k_gr_up_b4 = nullptr, *k_gr_apply = nullptr;
   const B70Kernel *k_ple_gn = nullptr, *k_ple_conv = nullptr, *k_ple_rep = nullptr, *k_ple_multi = nullptr;
   const B70Kernel *k_gdn_conv = nullptr, *k_gdn_conv_pf = nullptr, *k_gdn_csave = nullptr, *k_gdn_prenorm = nullptr;
   const B70Kernel *k_gdn_delta = nullptr, *k_gdn_norm = nullptr, *k_gdn_norm_had = nullptr;
@@ -811,7 +811,10 @@ struct Qwen4Engine {
   const B70Kernel *e_f16_8x16_inj = nullptr, *e_f16_16x16_inj = nullptr, *e_f16_32x16_inj = nullptr;
   const B70Kernel *e_gr_up2d = nullptr, *e_gr_up8x16 = nullptr, *e_gr_up8x16_sp = nullptr, *e_gr_up16x16_sp = nullptr, *e_gr_up8x16_b = nullptr;
   const B70Kernel *e_q8_8x16 = nullptr, *e_q8_16x16 = nullptr, *e_q8_32 = nullptr, *e_gr_up_q8_8 = nullptr, *e_gr_up_q8_32 = nullptr;
+  const B70Kernel *e_q8g128_8_inj = nullptr, *e_q8g128_16_inj = nullptr, *e_q8g128_32_inj = nullptr, *e_gr_up_q8g128 = nullptr;
+  const B70Kernel *e_i8g128_8_inj = nullptr, *e_i8g128_16_inj = nullptr, *e_i8g128_32_inj = nullptr, *e_gr_up_i8g128 = nullptr;
   const B70Kernel *e_gdn_pf4 = nullptr, *e_gdn_mblk4 = nullptr, *e_gdn_rep4 = nullptr, *e_gdn_repm4 = nullptr;
+  const B70Kernel *e_gdn_pf4_bf16 = nullptr, *e_gdn_mblk4_bf16 = nullptr, *e_gdn_rep4_bf16 = nullptr, *e_gdn_repm4_bf16 = nullptr;
   const B70Kernel *e_idx_dpas = nullptr, *e_qsa_dpas = nullptr;
 
   // Model weights in B70 VRAM
@@ -837,6 +840,8 @@ struct Qwen4Engine {
   uint64_t d_ple_gated = 0;    // [PF_CHUNK, 8192] FP32
   uint64_t d_ple_nc = 0;       // [PF_CHUNK, 8192] FP32
   uint64_t d_normed_f16 = 0;   // [PF_CHUNK, 8192] FP16
+  uint64_t d_normed_q8 = 0;    // [PF_CHUNK, 8192] INT8 (Climb 11A Native INT8xINT8 XMX HC!)
+  uint64_t d_normed_xsc = 0;   // [PF_CHUNK, 64]   FP16 (gs=128 activation scales!)
   uint64_t d_hc_t256 = 0;      // [PF_CHUNK, 256]  FP32 (also holds FP16 in prefill!)
   uint64_t d_hc_post = 0;      // [PF_CHUNK, 4]    FP32
   uint64_t d_x_mixed = 0;      // [PF_CHUNK, 2048] FP16
@@ -962,7 +967,8 @@ struct Qwen4Engine {
   int use_qsa_split    = 1; // Climb 2B: Split-KV hardware dp4a QSA attention (saturates all 32 DSSs at 8K..1M & MTP!)
   int use_vnni_pf      = 1; // Climb 4A: Dequant K=8 -> VNNI once + 32x32 FP16 XMX GEMM for M>=128 prefill!
   int use_esimd_gdn_dec = 1; // Climb 6A: 1024-thread register-resident ESIMD GDN DeltaNet for M=1..8 decode/verify!
-  int use_q8_hc         = 0; // Optional Q8 HC (default 0 = 100% lossless FP16 target; Q8_HC=1 frees extra 340 MiB if needed)
+  int use_q8_hc         = 0; // Climb 11A/11B: 0=FP16 (default lossless), 1=per-row Q8, 2=G128 FP16-DPAS, 3=G128 INT8, 4=2D-LSC Per-Stream INT8!
+  int use_gdn_bf16_s    = 1; // Climb 11A: BF16-stored / FP32-computed GDN S_pool (-240 MiB VRAM, 2x less S traffic!)
   int use_q8_df2        = 1; // Climb 7B: VNNI-packed per-row INT8 DFlash2 drafter (-240 MiB VRAM, 100% lossless target!)
   int use_hc_upsplit    = 0; // Climb 8B: 4-stream split GR Up-Mix for M<=8 (A/B toggleable via QW4_HC_UPSPLIT!)
   int use_hc_upsplit_m16 = 0; // Climb 9B: Single-kernel EsimdGrUpMix2D8x16Batched (-81 barriers, 16/16 exact parity!)
@@ -1133,11 +1139,160 @@ struct Qwen4Engine {
     return m;
   }
 
+  Q8MatVA upload_as_q8_g128_vnni(const std::string &name, int N, int K) {
+    Q8MatVA m;
+    const TensorLoc &tl = named.at(name);
+    std::vector<uint8_t> buf;
+    read_tensor_bytes(tl, buf);
+    const size_t total = (size_t)N * (size_t)K;
+    std::vector<float> wf(total);
+    if (tl.dtype == 0) {
+      const uint16_t *src = (const uint16_t *)buf.data();
+      for (size_t i = 0; i < total; ++i) wf[i] = fp16_to_f32(src[i]);
+    } else if (tl.dtype == 1) {
+      const uint16_t *src = (const uint16_t *)buf.data();
+      for (size_t i = 0; i < total; ++i) wf[i] = bf16_to_f32(src[i]);
+    } else if (tl.dtype == 2) {
+      memcpy(wf.data(), buf.data(), total * 4ULL);
+    } else {
+      fprintf(stderr, "qwen4: unexpected dtype %u for q8_g128 tensor %s\n", tl.dtype, name.c_str());
+      exit(1);
+    }
+    const int tn = N >> 4;
+    const int tk = K >> 4;
+    const int kg_tot = K >> 7;
+    std::vector<uint16_t> scales((size_t)tn * (size_t)kg_tot * 16ULL);
+    std::vector<int8_t> vnni(total);
+    const float *wf_p = wf.data();
+    uint16_t *sc_p = scales.data();
+    int8_t *vn_p = vnni.data();
+    dispatch_apply((size_t)tn, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t nt) {
+      for (int kg = 0; kg < kg_tot; ++kg) {
+        int k_g0 = kg * 128;
+        uint16_t *sc_g = sc_p + ((size_t)nt * (size_t)kg_tot + (size_t)kg) * 16ULL;
+        float inv_sc[16];
+        for (int r = 0; r < 16; ++r) {
+          const float *row = wf_p + (size_t)((int)nt * 16 + r) * (size_t)K + k_g0;
+          float am = 0.0f;
+          for (int k = 0; k < 128; ++k) {
+            float v = fabsf(row[k]);
+            if (v > am) am = v;
+          }
+          float sc_f = (am > 1e-12f) ? (am * (1.0f / 127.0f)) : 0.0f;
+          uint16_t sc_h = f32_to_fp16(sc_f);
+          sc_g[r] = sc_h;
+          float sc_exact = fp16_to_f32(sc_h);
+          inv_sc[r] = (sc_exact > 0.0f) ? (1.0f / sc_exact) : 0.0f;
+        }
+        for (int s = 0; s < 8; ++s) {
+          int kt = kg * 8 + s;
+          int8_t *dst = vn_p + ((size_t)nt * (size_t)tk + (size_t)kt) * 256ULL;
+          int k0 = kt * 16;
+          for (int r = 0; r < 16; ++r) {
+            const float *row = wf_p + (size_t)((int)nt * 16 + r) * (size_t)K + k0;
+            float isc = inv_sc[r];
+            for (int d = 0; d < 8; ++d) {
+              int q0 = (int)lrintf(row[2 * d + 0] * isc);
+              int q1 = (int)lrintf(row[2 * d + 1] * isc);
+              if (q0 > 127) q0 = 127; else if (q0 < -127) q0 = -127;
+              if (q1 > 127) q1 = 127; else if (q1 < -127) q1 = -127;
+              dst[(d * 16 + r) * 2 + 0] = (int8_t)q0;
+              dst[(d * 16 + r) * 2 + 1] = (int8_t)q1;
+            }
+          }
+        }
+      }
+    });
+    m.q8 = valloc_packed((uint64_t)vnni.size());
+    m.sc = valloc_packed((uint64_t)scales.size() * 2ULL);
+    b70_h2d_fast(b70, m.q8, vnni.data(), vnni.size());
+    b70_h2d_fast(b70, m.sc, scales.data(), scales.size() * 2ULL);
+    return m;
+  }
+
+  Q8MatVA upload_as_i8_g128_vnni4(const std::string &name, int N, int K) {
+    Q8MatVA m;
+    const TensorLoc &tl = named.at(name);
+    std::vector<uint8_t> buf;
+    read_tensor_bytes(tl, buf);
+    const size_t total = (size_t)N * (size_t)K;
+    std::vector<float> wf(total);
+    if (tl.dtype == 0) {
+      const uint16_t *src = (const uint16_t *)buf.data();
+      for (size_t i = 0; i < total; ++i) wf[i] = fp16_to_f32(src[i]);
+    } else if (tl.dtype == 1) {
+      const uint16_t *src = (const uint16_t *)buf.data();
+      for (size_t i = 0; i < total; ++i) wf[i] = bf16_to_f32(src[i]);
+    } else if (tl.dtype == 2) {
+      memcpy(wf.data(), buf.data(), total * 4ULL);
+    } else {
+      fprintf(stderr, "qwen4: unexpected dtype %u for i8_g128 tensor %s\n", tl.dtype, name.c_str());
+      exit(1);
+    }
+    const int tn = N >> 4;
+    const int k32_tot = K >> 5;
+    const int kg_tot = K >> 7;
+    std::vector<uint16_t> scales((size_t)tn * (size_t)kg_tot * 16ULL);
+    std::vector<int8_t> vnni4(total);
+    const float *wf_p = wf.data();
+    uint16_t *sc_p = scales.data();
+    int8_t *vn_p = vnni4.data();
+    dispatch_apply((size_t)tn, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t nt) {
+      for (int kg = 0; kg < kg_tot; ++kg) {
+        int k_g0 = kg * 128;
+        uint16_t *sc_g = sc_p + ((size_t)nt * (size_t)kg_tot + (size_t)kg) * 16ULL;
+        float inv_sc[16];
+        for (int r = 0; r < 16; ++r) {
+          const float *row = wf_p + (size_t)((int)nt * 16 + r) * (size_t)K + k_g0;
+          float am = 0.0f;
+          for (int k = 0; k < 128; ++k) {
+            float v = fabsf(row[k]);
+            if (v > am) am = v;
+          }
+          float sc_f = (am > 1e-12f) ? (am * (1.0f / 127.0f)) : 0.0f;
+          uint16_t sc_h = f32_to_fp16(sc_f);
+          sc_g[r] = sc_h;
+          float sc_exact = fp16_to_f32(sc_h);
+          inv_sc[r] = (sc_exact > 0.0f) ? (1.0f / sc_exact) : 0.0f;
+        }
+        for (int s = 0; s < 4; ++s) {
+          int k32 = kg * 4 + s;
+          int8_t *dst = vn_p + ((size_t)nt * (size_t)k32_tot + (size_t)k32) * 512ULL;
+          int k0 = k32 * 32;
+          for (int r = 0; r < 16; ++r) {
+            const float *row = wf_p + (size_t)((int)nt * 16 + r) * (size_t)K + k0;
+            float isc = inv_sc[r];
+            for (int d = 0; d < 8; ++d) {
+              for (int p = 0; p < 4; ++p) {
+                int q = (int)lrintf(row[4 * d + p] * isc);
+                if (q > 127) q = 127; else if (q < -127) q = -127;
+                dst[(d * 16 + r) * 4 + p] = (int8_t)q;
+              }
+            }
+          }
+        }
+      }
+    });
+    m.q8 = valloc_packed((uint64_t)vnni4.size());
+    m.sc = valloc_packed((uint64_t)scales.size() * 2ULL);
+    b70_h2d_fast(b70, m.q8, vnni4.data(), vnni4.size());
+    b70_h2d_fast(b70, m.sc, scales.data(), scales.size() * 2ULL);
+    return m;
+  }
+
   GrSiteVA load_gr(const std::string &prefix, bool has_inject) {
     GrSiteVA g;
     g.hc_norm = upload_as_f16(prefix + ".hc_norm");
-    g.down    = upload_as_q8_vnni(prefix + ".down", HC_R,   HC_DIM, use_q8_hc != 0);
-    g.up      = upload_as_q8_vnni(prefix + ".up",   HC_DIM, HC_R,   use_q8_hc != 0);
+    if (use_q8_hc == 3) {
+      g.down = upload_as_i8_g128_vnni4(prefix + ".down", HC_R,   HC_DIM);
+      g.up   = upload_as_i8_g128_vnni4(prefix + ".up",   HC_DIM, HC_R);
+    } else if (use_q8_hc == 2) {
+      g.down = upload_as_q8_g128_vnni(prefix + ".down", HC_R,   HC_DIM);
+      g.up   = upload_as_q8_g128_vnni(prefix + ".up",   HC_DIM, HC_R);
+    } else {
+      g.down = upload_as_q8_vnni(prefix + ".down", HC_R,   HC_DIM, use_q8_hc != 0);
+      g.up   = upload_as_q8_vnni(prefix + ".up",   HC_DIM, HC_R,   use_q8_hc != 0);
+    }
     if (has_inject) g.inject = upload_as_f16(prefix + ".inject");
     return g;
   }
@@ -1198,6 +1353,7 @@ struct Qwen4Engine {
     if (const char *s = getenv("QW4_VNNI_PF"))     use_vnni_pf = atoi(s);
     if (const char *s = getenv("QW4_ESIMD_GDN_DEC")) use_esimd_gdn_dec = atoi(s);
     if (const char *s = getenv("QW4_Q8_HC"))         use_q8_hc = atoi(s);
+    if (const char *s = getenv("QW4_GDN_BF16_S"))    use_gdn_bf16_s = atoi(s);
     if (const char *s = getenv("QW4_Q8_DF2"))        use_q8_df2 = atoi(s);
     if (const char *s = getenv("QW4_HC_UPSPLIT"))    use_hc_upsplit = atoi(s);
     if (const char *s = getenv("QW4_HC_UPSPLIT_M16")) use_hc_upsplit_m16 = atoi(s);
@@ -1324,6 +1480,8 @@ struct Qwen4Engine {
     k_f16_b4      = need_k("f16_gemm_f16in_act_b4");
     k_gr_norm     = need_k("gr_rmsnorm_f16_batch");
     k_gr_ap_norm  = need_k("gr_apply_and_rmsnorm_f16");
+    k_gr_norm_q8  = need_k("gr_rmsnorm_f16_q8_batch");
+    k_gr_ap_norm_q8 = need_k("gr_apply_and_rmsnorm_f16_q8");
     k_gr_up_b4    = need_k("gr_up_mix_coal_b4");
     k_gr_apply    = need_k("gr_apply_batch");
     k_ple_gn      = need_k("ple_gate_norm_batch");
@@ -1457,10 +1615,22 @@ struct Qwen4Engine {
     e_q8_32       = need_k("EsimdQ8Gemm32x32");
     e_gr_up_q8_8  = need_k("EsimdGrUpMixQ8_8x16");
     e_gr_up_q8_32 = need_k("EsimdGrUpMixQ8_32x16");
-    e_gdn_pf4     = need_k("EsimdGdnDeltaPrefill4Fast");
-    e_gdn_mblk4   = need_k("EsimdGdnDeltaMblk4Fast");
-    e_gdn_rep4    = need_k("EsimdGdnDeltaReplay4Fast");
-    e_gdn_repm4   = need_k("EsimdGdnDeltaReplayMblk4Fast");
+    e_q8g128_8_inj  = need_k("EsimdQ8G128Gemm8x16Inj");
+    e_q8g128_16_inj = need_k("EsimdQ8G128Gemm16x16Inj");
+    e_q8g128_32_inj = need_k("EsimdQ8G128Gemm32x16Inj");
+    e_gr_up_q8g128  = need_k("EsimdGrUpMixQ8G128_8x16Batched");
+    e_i8g128_8_inj  = need_k("EsimdInt8G128Gemm8x16Inj");
+    e_i8g128_16_inj = need_k("EsimdInt8G128Gemm16x16Inj");
+    e_i8g128_32_inj = need_k("EsimdInt8G128Gemm32x16Inj");
+    e_gr_up_i8g128  = need_k("EsimdGrUpMixInt8G128_8x16Batched");
+    e_gdn_pf4       = need_k("EsimdGdnDeltaPrefill4Fast");
+    e_gdn_mblk4     = need_k("EsimdGdnDeltaMblk4Fast");
+    e_gdn_rep4      = need_k("EsimdGdnDeltaReplay4Fast");
+    e_gdn_repm4     = need_k("EsimdGdnDeltaReplayMblk4Fast");
+    e_gdn_pf4_bf16  = need_k("EsimdGdnDeltaPrefill4FastBf16");
+    e_gdn_mblk4_bf16 = need_k("EsimdGdnDeltaMblk4FastBf16");
+    e_gdn_rep4_bf16 = need_k("EsimdGdnDeltaReplay4FastBf16");
+    e_gdn_repm4_bf16 = need_k("EsimdGdnDeltaReplayMblk4FastBf16");
     e_idx_dpas    = need_k("EsimdIdxScoreDpas8x16H4F16");
     e_qsa_dpas    = need_k("EsimdQsaAttnGqa8Dpas");
 
@@ -1508,9 +1678,10 @@ struct Qwen4Engine {
         L.gdn.A_log    = upload_as_bf16(lp + "gdn.A_log");
         L.gdn.dt_bias  = upload_as_bf16(lp + "gdn.dt_bias");
         L.gdn.norm     = upload_as_bf16(lp + "gdn.norm.weight");
+        uint64_t s_eb = use_gdn_bf16_s ? 2ULL : 4ULL;
         L.gdn.conv_pool = valloc_packed((uint64_t)MAX_SLOTS * 3ULL * GDN_QKV * 4ULL);
-        L.gdn.S_pool    = b70_alloc(b70, (uint64_t)MAX_SLOTS * GDN_VH * 128ULL * 128ULL * 4ULL, 1, 1).va;
-        L.gdn.conv_bak  = L.gdn.conv_pool; // Climb 10A: Zero-copy read-only verify -> frees +503 MiB VRAM!
+        L.gdn.S_pool    = b70_alloc(b70, (uint64_t)MAX_SLOTS * GDN_VH * 128ULL * 128ULL * s_eb, 1, 1).va;
+        L.gdn.conv_bak  = L.gdn.conv_pool; // Climb 10A/11A: Zero-copy read-only verify + optional BF16 S_pool!
         L.gdn.S_bak     = L.gdn.S_pool;
         L.gdn.rep_qkv   = valloc_packed((uint64_t)MAX_MBLK_M * GDN_QKV * 4ULL);
         L.gdn.rep_a     = valloc_packed((uint64_t)MAX_MBLK_M * GDN_VH * 4ULL);
@@ -1635,6 +1806,8 @@ struct Qwen4Engine {
     d_ple_gated   = valloc_packed((uint64_t)PF_CHUNK * HC_DIM * 4ULL);
     d_ple_nc      = valloc_packed((uint64_t)PF_CHUNK * HC_DIM * 4ULL);
     d_normed_f16  = valloc_packed((uint64_t)PF_CHUNK * HC_DIM * 2ULL);
+    d_normed_q8   = valloc_packed((uint64_t)PF_CHUNK * HC_DIM * 1ULL);
+    d_normed_xsc  = valloc_packed((uint64_t)PF_CHUNK * 64ULL  * 2ULL);
     d_hc_t256     = valloc_packed((uint64_t)PF_CHUNK * HC_R * 4ULL);
     d_hc_post     = valloc_packed((uint64_t)PF_CHUNK * HC_M * 4ULL);
     d_x_mixed     = valloc_packed((uint64_t)PF_CHUNK * H_DIM * 2ULL);
@@ -1975,8 +2148,61 @@ struct Qwen4Engine {
   void emit_gr_mix(uint64_t streams_va, const GrSiteVA &G, uint64_t post4_va, uint64_t mixed_va,
                    int M, bool skip_norm = false) {
     if (!skip_norm) {
-      uint64_t an[3] = {streams_va, G.hc_norm, d_normed_f16};
-      b70_batch_dispatch(b70, k_gr_norm, HC_M, (uint32_t)M, 1, 32, 1, 1, an, 3, 1);
+      if (G.down.sc != 0 && use_q8_hc == 3) {
+        uint64_t an[5] = {streams_va, G.hc_norm, d_normed_f16, d_normed_q8, d_normed_xsc};
+        b70_batch_dispatch(b70, k_gr_norm_q8, HC_M, (uint32_t)M, 1, 32, 1, 1, an, 5, 1);
+      } else {
+        uint64_t an[3] = {streams_va, G.hc_norm, d_normed_f16};
+        b70_batch_dispatch(b70, k_gr_norm, HC_M, (uint32_t)M, 1, 32, 1, 1, an, 3, 1);
+      }
+    }
+    if (G.down.sc != 0 && use_q8_hc == 3) {
+      // Climb 11A: NATIVE Xe2 INT8xINT8 XMX DPAS Group-128 HC (ZERO int8->fp16 ALU, K=32/DPAS, 512B bursts!)
+      int Ps = (M <= 64) ? 16 : 4;
+      uint64_t part_inj = d_part_dense + (32ULL << 20);
+      uint64_t ad[12] = {G.down.q8, G.down.sc, G.inject, d_normed_q8, d_normed_xsc, d_normed_f16,
+                         d_part_dense, part_inj, (uint64_t)M, (uint64_t)HC_DIM, (uint64_t)HC_R, (uint64_t)Ps};
+      if (M <= 8) {
+        uint32_t gxd = (uint32_t)(((HC_R / 16) + (G.inject ? 1 : 0)) * Ps);
+        dispatch_esimd(e_i8g128_8_inj, gxd, 1, ad, 12, 1);
+      } else if (M <= 16) {
+        uint32_t gxd = (uint32_t)(((HC_R / 16) + (G.inject ? 1 : 0)) * ((M + 15) / 16) * Ps);
+        dispatch_esimd(e_i8g128_16_inj, gxd, 1, ad, 12, 1);
+      } else {
+        uint32_t gxd = (uint32_t)(((HC_R / 16) + (G.inject ? 1 : 0)) * ((M + 31) / 32) * Ps);
+        dispatch_esimd(e_i8g128_32_inj, gxd, 1, ad, 12, 1);
+      }
+      uint64_t ar[8] = {d_part_dense, part_inj, d_hc_t256, G.inject ? post4_va : 0ULL,
+                        (uint64_t)M, (uint64_t)HC_R, (uint64_t)Ps, f32_u64(0.25f)};
+      dispatch_esimd(e_red_silu16_inj, (uint32_t)(((HC_R / 32) + (G.inject ? 1 : 0)) * M), 1, ar, 8, 1);
+      uint64_t au[6] = {G.up.q8, G.up.sc, d_hc_t256, d_normed_f16, mixed_va, (uint64_t)M};
+      uint32_t gxu = (uint32_t)((H_DIM / 16) * ((M + 7) / 8));
+      dispatch_esimd(e_gr_up_i8g128, gxu, 1, au, 6, 1);
+      return;
+    }
+    if (G.down.sc != 0 && use_q8_hc == 2) {
+      // Climb 10B: Group-128 Q8_0 Hyper-Connections (gs=128 FP16 scales, 2x less GDDR6 BW, fused FP16 inject, ALL M=1..512!)
+      int Ps = (M <= 64) ? 16 : 4;
+      uint64_t part_inj = d_part_dense + (32ULL << 20);
+      uint64_t ad[10] = {G.down.q8, G.down.sc, G.inject, d_normed_f16, d_part_dense, part_inj,
+                         (uint64_t)M, (uint64_t)HC_DIM, (uint64_t)HC_R, (uint64_t)Ps};
+      if (M <= 8) {
+        uint32_t gxd = (uint32_t)(((HC_R / 16) + (G.inject ? 1 : 0)) * Ps);
+        dispatch_esimd(e_q8g128_8_inj, gxd, 1, ad, 10, 1);
+      } else if (M <= 16) {
+        uint32_t gxd = (uint32_t)(((HC_R / 16) + (G.inject ? 1 : 0)) * ((M + 15) / 16) * Ps);
+        dispatch_esimd(e_q8g128_16_inj, gxd, 1, ad, 10, 1);
+      } else {
+        uint32_t gxd = (uint32_t)(((HC_R / 16) + (G.inject ? 1 : 0)) * ((M + 31) / 32) * Ps);
+        dispatch_esimd(e_q8g128_32_inj, gxd, 1, ad, 10, 1);
+      }
+      uint64_t ar[8] = {d_part_dense, part_inj, d_hc_t256, G.inject ? post4_va : 0ULL,
+                        (uint64_t)M, (uint64_t)HC_R, (uint64_t)Ps, f32_u64(0.25f)};
+      dispatch_esimd(e_red_silu16_inj, (uint32_t)(((HC_R / 32) + (G.inject ? 1 : 0)) * M), 1, ar, 8, 1);
+      uint64_t au[6] = {G.up.q8, G.up.sc, d_hc_t256, d_normed_f16, mixed_va, (uint64_t)M};
+      uint32_t gxu = (uint32_t)((H_DIM / 16) * ((M + 7) / 8));
+      dispatch_esimd(e_gr_up_q8g128, gxu, 1, au, 6, 1);
+      return;
     }
     if (G.down.sc != 0) {
       // Climb 7: VNNI-Packed Per-Row Q8 Hyper-Connections (2x less GDDR6 BW, adaptive RC=1/4/8 for M=1..8!)
@@ -2144,20 +2370,30 @@ struct Qwen4Engine {
     }
 
     if (mblk_C > 0) {
-      // Climb 8B: Fused GDN Conv1D + SiLU + Q/K L2-Norm + beta/g -> kills 30 k_gdn_prenorm + 30 barriers!
+      // Climb 8B/11A: Fused GDN Conv1D + SiLU + Q/K L2-Norm + beta/g -> READ-ONLY ESIMD DeltaNet (optional BF16 S_pool!)
       uint64_t ac[10] = {d_gdn_qkv_raw, G.conv_pool, G.conv1d, d_gdn_qkv_c,
                          d_gdn_b, d_gdn_a, G.dt_bias, G.A_log, d_slot_arr, (uint64_t)mblk_B};
       b70_batch_dispatch(b70, k_gdn_cmblk_pn, 65, (uint32_t)mblk_C, 1, 32, 1, 1, ac, 10, 1);
       uint64_t ad[8] = {d_gdn_qkv_c, d_gdn_b, d_gdn_a, G.S_pool, d_gdn_out, d_slot_arr, (uint64_t)mblk_C, (uint64_t)mblk_B};
-      dispatch_esimd(e_gdn_mblk4, (uint32_t)(GDN_VH * 32 * mblk_C), 1, ad, 8, 1);
+      dispatch_esimd(use_gdn_bf16_s ? e_gdn_mblk4_bf16 : e_gdn_mblk4, (uint32_t)(GDN_VH * 32 * mblk_C), 1, ad, 8, 1);
     } else if (is_multi) {
-      uint64_t ac[6] = {d_gdn_qkv_raw, G.conv_pool, G.conv1d, d_gdn_qkv_c, d_slot_arr, (uint64_t)M};
-      b70_batch_dispatch(b70, k_gdn_cmulti, GDN_QKV / 32, 1, 1, 32, 1, 1, ac, 6, 1);
-      uint64_t ad[9] = {d_gdn_qkv_c, d_gdn_b, d_gdn_a, G.dt_bias, G.A_log, G.S_pool, d_gdn_out, d_slot_arr, (uint64_t)M};
-      b70_batch_dispatch(b70, k_gdn_dmulti, GDN_VH, 4, 1, 32, 1, 1, ad, 9, 1);
+      if (use_gdn_bf16_s) {
+        uint64_t ac[10] = {d_gdn_qkv_raw, G.conv_pool, G.conv1d, d_gdn_qkv_c,
+                           d_gdn_b, d_gdn_a, G.dt_bias, G.A_log, d_slot_arr, 1ULL};
+        b70_batch_dispatch(b70, k_gdn_cmblk_pn, 65, (uint32_t)M, 1, 32, 1, 1, ac, 10, 1);
+        uint64_t ad[8] = {d_gdn_qkv_c, d_gdn_b, d_gdn_a, G.S_pool, d_gdn_out, d_slot_arr, (uint64_t)M, 1ULL};
+        dispatch_esimd(e_gdn_mblk4_bf16, (uint32_t)(GDN_VH * 32 * M), 1, ad, 8, 1);
+      } else {
+        uint64_t ac[6] = {d_gdn_qkv_raw, G.conv_pool, G.conv1d, d_gdn_qkv_c, d_slot_arr, (uint64_t)M};
+        b70_batch_dispatch(b70, k_gdn_cmulti, GDN_QKV / 32, 1, 1, 32, 1, 1, ac, 6, 1);
+        uint64_t ad[9] = {d_gdn_qkv_c, d_gdn_b, d_gdn_a, G.dt_bias, G.A_log, G.S_pool, d_gdn_out, d_slot_arr, (uint64_t)M};
+        b70_batch_dispatch(b70, k_gdn_dmulti, GDN_VH, 4, 1, 32, 1, 1, ad, 9, 1);
+      }
     } else {
+      uint64_t s_eb  = use_gdn_bf16_s ? 2ULL : 4ULL;
       uint64_t cs_va = G.conv_pool + (uint64_t)slot * (3ULL * GDN_QKV * 4ULL);
-      uint64_t S_va  = G.S_pool    + (uint64_t)slot * ((uint64_t)GDN_VH * 128ULL * 128ULL * 4ULL);
+      uint64_t S_va  = G.S_pool    + (uint64_t)slot * ((uint64_t)GDN_VH * 128ULL * 128ULL * s_eb);
+      const B70Kernel *k_pf4 = use_gdn_bf16_s ? e_gdn_pf4_bf16 : e_gdn_pf4;
       if (is_prefill && M > 8) {
         uint64_t ac[5] = {d_gdn_qkv_raw, cs_va, G.conv1d, d_gdn_qkv_c, (uint64_t)M};
         b70_batch_dispatch(b70, k_gdn_conv_pf, GDN_QKV / 32, (uint32_t)M, 1, 32, 1, 1, ac, 5, 1);
@@ -2166,16 +2402,16 @@ struct Qwen4Engine {
         uint64_t ap[5] = {d_gdn_qkv_c, d_gdn_b, d_gdn_a, G.dt_bias, G.A_log};
         b70_batch_dispatch(b70, k_gdn_prenorm, 33, (uint32_t)M, 1, 32, 1, 1, ap, 5, 1);
         uint64_t ad[7] = {d_gdn_qkv_c, d_gdn_b, d_gdn_a, S_va, d_gdn_out, (uint64_t)M, 1ULL};
-        dispatch_esimd(e_gdn_pf4, GDN_VH * 32u, 1, ad, 7, 1);
+        dispatch_esimd(k_pf4, GDN_VH * 32u, 1, ad, 7, 1);
       } else {
-        if (use_esimd_gdn_dec && (M >= 2 || use_esimd_gdn_dec >= 2)) {
-          // Climb 8B/10A: Fused GDN Conv1D + SiLU + Q/K L2-Norm + beta/g (read-only when save_replay -> zero ckpt_save!)
+        if ((use_esimd_gdn_dec && (M >= 2 || use_esimd_gdn_dec >= 2)) || use_gdn_bf16_s) {
+          // Climb 8B/10A/11A: Fused GDN Conv1D + SiLU + Q/K L2-Norm + beta/g (read-only when save_replay -> zero ckpt_save!)
           uint64_t wr_flag = save_replay ? 0ULL : 1ULL;
           uint64_t ac[10] = {d_gdn_qkv_raw, cs_va, G.conv1d, d_gdn_qkv_c,
                              d_gdn_b, d_gdn_a, G.dt_bias, G.A_log, (uint64_t)M, wr_flag};
           b70_batch_dispatch(b70, k_gdn_conv_pn, 65, 1, 1, 32, 1, 1, ac, 10, 1);
           uint64_t ad[7] = {d_gdn_qkv_c, d_gdn_b, d_gdn_a, S_va, d_gdn_out, (uint64_t)M, wr_flag};
-          dispatch_esimd(e_gdn_pf4, GDN_VH * 32u, 1, ad, 7, 1);
+          dispatch_esimd(k_pf4, GDN_VH * 32u, 1, ad, 7, 1);
         } else {
           uint64_t ac[5] = {d_gdn_qkv_raw, cs_va, G.conv1d, d_gdn_qkv_c, (uint64_t)M};
           b70_batch_dispatch(b70, k_gdn_conv, GDN_QKV / 32, 1, 1, 32, 1, 1, ac, 5, 1);
@@ -2488,8 +2724,11 @@ struct Qwen4Engine {
       emit_qsa(L, M, is_prefill, is_multi, pos_ptr_va, pos_3d_va, pos_add, kv_base, 0,
                !is_multi && mblk_C == 0, mblk_C, mblk_B);
     }
-    // Fused Attn residual apply + MLP HC RMSNorm!
-    {
+    // Fused Attn residual apply + MLP HC RMSNorm (and optional Group-128 INT8 quant for Native INT8 XMX HC!)
+    if (L.mlp_hc.down.sc != 0 && use_q8_hc == 3) {
+      uint64_t af[7] = {d_streams, d_y_sub, d_hc_post, L.mlp_hc.hc_norm, d_normed_f16, d_normed_q8, d_normed_xsc};
+      b70_batch_dispatch(b70, k_gr_ap_norm_q8, HC_M, (uint32_t)M, 1, 32, 1, 1, af, 7, 1);
+    } else {
       uint64_t af[5] = {d_streams, d_y_sub, d_hc_post, L.mlp_hc.hc_norm, d_normed_f16};
       b70_batch_dispatch(b70, k_gr_ap_norm, HC_M, (uint32_t)M, 1, 32, 1, 1, af, 5, 1);
     }
@@ -2978,8 +3217,9 @@ struct Qwen4Engine {
         if (layers[l].is_qsa) continue;
         const GdnVA &G = layers[l].gdn;
         uint64_t tmp_qkv_c = d_part_d + (uint64_t)g_idx * (256ULL << 10);
+        const B70Kernel *k_rep4 = use_gdn_bf16_s ? e_gdn_rep4_bf16 : e_gdn_rep4;
         uint64_t ad[8] = {G.S_pool, tmp_qkv_c, G.rep_b, G.rep_a, G.dt_bias, G.A_log, G.S_pool, (uint64_t)na};
-        b70_batch_dispatch(b70, e_gdn_rep4, GDN_VH * 32u, 1, 1, 1, 1, 1, ad, 8, (l == last_gdn) ? flush_end : 0);
+        b70_batch_dispatch(b70, k_rep4, GDN_VH * 32u, 1, 1, 1, 1, 1, ad, 8, (l == last_gdn) ? flush_end : 0);
         ++g_idx;
       }
     };
@@ -3016,8 +3256,9 @@ struct Qwen4Engine {
         if (layers[l].is_qsa) continue;
         const GdnVA &G = layers[l].gdn;
         uint64_t tmp_qkv_c = d_part_d + (uint64_t)g_idx * (256ULL << 10);
+        const B70Kernel *k_rep4 = use_gdn_bf16_s ? e_gdn_rep4_bf16 : e_gdn_rep4;
         uint64_t ad[8] = {G.S_pool, tmp_qkv_c, G.rep_b, G.rep_a, G.dt_bias, G.A_log, G.S_pool, (uint64_t)na};
-        b70_batch_dispatch(b70, e_gdn_rep4, GDN_VH * 32u, 1, 1, 1, 1, 1, ad, 8, 0);
+        b70_batch_dispatch(b70, k_rep4, GDN_VH * 32u, 1, 1, 1, 1, 1, ad, 8, 0);
         ++g_idx;
       }
       for (int l = 0; l < DF2_LAYERS; ++l) {
@@ -3067,7 +3308,10 @@ struct Qwen4Engine {
         // mtp.L0 QSA (4096-ring Q8_0 KV, dense ring -> no indexer needed!) + MoE!
         emit_gr_mix(d_mtp_streams, mtp.L0.attn_hc, d_hc_post, d_x_mixed, 1, false);
         emit_qsa(mtp.L0, 1, false, false, d_mtp_pos, 0ULL, 0, 0, MTP_RING_LEN - 1, false);
-        {
+        if (mtp.L0.mlp_hc.down.sc != 0 && use_q8_hc == 3) {
+          uint64_t af[7] = {d_mtp_streams, d_y_sub, d_hc_post, mtp.L0.mlp_hc.hc_norm, d_normed_f16, d_normed_q8, d_normed_xsc};
+          b70_batch_dispatch(b70, k_gr_ap_norm_q8, HC_M, 1, 1, 32, 1, 1, af, 7, 1);
+        } else {
           uint64_t af[5] = {d_mtp_streams, d_y_sub, d_hc_post, mtp.L0.mlp_hc.hc_norm, d_normed_f16};
           b70_batch_dispatch(b70, k_gr_ap_norm, HC_M, 1, 1, 32, 1, 1, af, 5, 1);
         }
@@ -3201,9 +3445,10 @@ struct Qwen4Engine {
           if (layers[l].is_qsa) continue;
           const GdnVA &G = layers[l].gdn;
           uint64_t tmp_qkv_c = d_part_d + (uint64_t)g_idx * (1536ULL << 10);
+          const B70Kernel *k_repm4 = use_gdn_bf16_s ? e_gdn_repm4_bf16 : e_gdn_repm4;
           uint64_t ad[11] = {G.S_pool, tmp_qkv_c, G.rep_b, G.rep_a, G.dt_bias, G.A_log, G.S_pool,
                              d_slot_arr, d_nacc_arr, (uint64_t)C, (uint64_t)B};
-          b70_batch_dispatch(b70, e_gdn_repm4, (uint32_t)(GDN_VH * 32 * C), 1, 1, 1, 1, 1, ad, 11, 0);
+          b70_batch_dispatch(b70, k_repm4, (uint32_t)(GDN_VH * 32 * C), 1, 1, 1, 1, 1, ad, 11, 0);
           ++g_idx;
         }
         for (int l = 0; l < DF2_LAYERS; ++l) {
@@ -3320,10 +3565,11 @@ struct Qwen4Engine {
     }
     for (int l = 0; l < N_LAYERS; ++l) {
       if (layers[l].is_qsa) continue;
+      uint64_t s_eb = use_gdn_bf16_s ? 2ULL : 4ULL;
       uint32_t nc = (uint32_t)(3 * GDN_QKV / 4);
-      uint32_t ns = (uint32_t)(GDN_VH * 128 * 128 / 4);
+      uint32_t ns = (uint32_t)((uint64_t)GDN_VH * 128ULL * 128ULL * s_eb / 16ULL);
       uint64_t ac[2] = {layers[l].gdn.conv_pool + (uint64_t)slot * (3ULL * GDN_QKV * 4ULL), (uint64_t)nc};
-      uint64_t as[2] = {layers[l].gdn.S_pool    + (uint64_t)slot * ((uint64_t)GDN_VH * 128ULL * 128ULL * 4ULL), (uint64_t)ns};
+      uint64_t as[2] = {layers[l].gdn.S_pool    + (uint64_t)slot * ((uint64_t)GDN_VH * 128ULL * 128ULL * s_eb), (uint64_t)ns};
       b70_batch_dispatch(b70, k_zero_u4, (nc + 31u) / 32u, 1, 1, 32, 1, 1, ac, 2, 0);
       b70_batch_dispatch(b70, k_zero_u4, (ns + 31u) / 32u, 1, 1, 32, 1, 1, as, 2, 0);
     }

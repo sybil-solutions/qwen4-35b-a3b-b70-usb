@@ -389,6 +389,87 @@ __kernel void gr_apply_and_rmsnorm_f16(
   }
 }
 
+// Climb 11A: GR RMSNorm -> FP16 + Group-128 INT8 (for Native Xe2 INT8xINT8 XMX DPAS HC!)
+// Grid: (4, M, 1), local: (32, 1, 1)
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void gr_rmsnorm_f16_q8_batch(
+    __global const float *streams_m, __global const half *hc_norm_w,
+    __global half *normed_f16_m, __global char *normed_q8_m, __global half *normed_xsc_m)
+{
+  uint lane = get_local_id(0);
+  uint h    = get_group_id(0);
+  uint m    = get_group_id(1);
+  __global const float *sp = streams_m + (size_t)m * HC_DIM + h * H_DIM;
+  __global const half  *wp = hc_norm_w + h * H_DIM;
+  __global half        *op = normed_f16_m + (size_t)m * HC_DIM + h * H_DIM;
+  __global char        *oq = normed_q8_m  + (size_t)m * HC_DIM + h * H_DIM;
+  __global half        *os = normed_xsc_m + (size_t)m * 64ul   + h * 16u;
+  float ss = 0.0f;
+  for (uint i = lane * 4u; i < H_DIM; i += 128u) { float4 v = vload4(0, sp + i); ss += dot(v, v); }
+  float rstd = rsqrt(sg32_sum(ss) * (1.0f / 2048.0f) + 1e-6f);
+  for (uint i = lane * 4u; i < H_DIM; i += 128u) {
+    float4 v = vload4(0, sp + i);
+    float4 w = convert_float4(vload4(0, wp + i)) + (float4)(1.0f);
+    float4 y = v * rstd * w;
+    vstore4(convert_half4(y), 0, op + i);
+    float am = fmax(fmax(fabs(y.x), fabs(y.y)), fmax(fabs(y.z), fabs(y.w)));
+    am = sg32_max(am);
+    half sc = (am > 1e-12f) ? (half)(am * (1.0f / 127.0f)) : (half)0.0h;
+    float isc = ((float)sc > 0.0f) ? (1.0f / (float)sc) : 0.0f;
+    char4 q = (char4)(
+      (char)clamp((int)rint(y.x * isc), -127, 127),
+      (char)clamp((int)rint(y.y * isc), -127, 127),
+      (char)clamp((int)rint(y.z * isc), -127, 127),
+      (char)clamp((int)rint(y.w * isc), -127, 127));
+    vstore4(q, 0, oq + i);
+    if (lane == 0u) os[i >> 7] = sc;
+  }
+}
+
+// Climb 11A: Fused gr_apply + next site's gr_rmsnorm -> FP16 + Group-128 INT8!
+// Grid: (4, M, 1), local: (32, 1, 1)
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void gr_apply_and_rmsnorm_f16_q8(
+    __global float *streams_m, __global const float *y_m, __global const float *post4_m,
+    __global const half *hc_norm_w, __global half *normed_f16_m,
+    __global char *normed_q8_m, __global half *normed_xsc_m)
+{
+  uint lane = get_local_id(0);
+  uint h    = get_group_id(0);
+  uint m    = get_group_id(1);
+  float ph  = post4_m[(size_t)m * HC_M + h];
+  __global float *sp       = streams_m + (size_t)m * HC_DIM + h * H_DIM;
+  __global const float *yp = y_m       + (size_t)m * H_DIM;
+  __global const half  *wp = hc_norm_w + h * H_DIM;
+  float ss = 0.0f;
+  for (uint i = lane * 4u; i < H_DIM; i += 128u) {
+    float4 v = vload4(0, sp + i) + ph * vload4(0, yp + i);
+    vstore4(v, 0, sp + i);
+    ss += dot(v, v);
+  }
+  float rstd = rsqrt(sg32_sum(ss) * (1.0f / 2048.0f) + 1e-6f);
+  __global half *dst = normed_f16_m + (size_t)m * HC_DIM + h * H_DIM;
+  __global char *oq  = normed_q8_m  + (size_t)m * HC_DIM + h * H_DIM;
+  __global half *os  = normed_xsc_m + (size_t)m * 64ul   + h * 16u;
+  for (uint i = lane * 4u; i < H_DIM; i += 128u) {
+    float4 v = vload4(0, sp + i);
+    float4 w = convert_float4(vload4(0, wp + i)) + (float4)(1.0f);
+    float4 y = v * rstd * w;
+    vstore4(convert_half4(y), 0, dst + i);
+    float am = fmax(fmax(fabs(y.x), fabs(y.y)), fmax(fabs(y.z), fabs(y.w)));
+    am = sg32_max(am);
+    half sc = (am > 1e-12f) ? (half)(am * (1.0f / 127.0f)) : (half)0.0h;
+    float isc = ((float)sc > 0.0f) ? (1.0f / (float)sc) : 0.0f;
+    char4 q = (char4)(
+      (char)clamp((int)rint(y.x * isc), -127, 127),
+      (char)clamp((int)rint(y.y * isc), -127, 127),
+      (char)clamp((int)rint(y.z * isc), -127, 127),
+      (char)clamp((int)rint(y.w * isc), -127, 127));
+    vstore4(q, 0, oq + i);
+    if (lane == 0u) os[i >> 7] = sc;
+  }
+}
+
 // Coalesced 4-col GR Up-Mix (HC_R=256 = 2 x 128 exact, NO tail branch!):
 // Grid: (2048/4 = 512, M, 1), local: (32, 1, 1)
 __attribute__((intel_reqd_sub_group_size(32)))

@@ -106,7 +106,7 @@ CL_KERNELS = [
     "copy_u4", "zero_u4", "copy_i32",
     "decode_embed_k6_batch", "init_streams_and_ple_sram", "init_streams_from_vram_f16",
     "f16_gemm_f16in_act_batch", "f16_gemm_f16in_act_b4",
-    "gr_rmsnorm_f16_batch", "gr_apply_and_rmsnorm_f16", "gr_up_mix_coal_b4", "gr_apply_batch",
+    "gr_rmsnorm_f16_batch", "gr_apply_and_rmsnorm_f16", "gr_rmsnorm_f16_q8_batch", "gr_apply_and_rmsnorm_f16_q8", "gr_up_mix_coal_b4", "gr_apply_batch",
     "ple_gate_norm_batch", "ple_dilated_conv_add_batch", "ple_conv_replay_only", "ple_dilated_conv_add_multi",
     "gdn_conv_silu_batch", "gdn_conv_silu_pf", "gdn_conv_state_save", "gdn_pre_norm_ab_pf",
     "gdn_delta_norm_batch_fast", "gdn_rmsnorm_gate_batch",
@@ -160,6 +160,9 @@ ESIMD_KERNELS = [
     "EsimdReduceSiluF16Inj", "EsimdF16Gemm2D8x16Inj", "EsimdF16Gemm2D16x16Inj", "EsimdGrUpMix2D16x16Split",
     "EsimdMoeK4GuGrp8SwiGlu", "EsimdMoeK4GuGrp16SwiGlu",
     "EsimdF16Gemm2D32x16Inj", "EsimdGrUpMix2D8x16Batched",
+    "EsimdQ8G128Gemm8x16Inj", "EsimdQ8G128Gemm16x16Inj", "EsimdQ8G128Gemm32x16Inj", "EsimdGrUpMixQ8G128_8x16Batched",
+    "EsimdGdnDeltaPrefill4FastBf16", "EsimdGdnDeltaMblk4FastBf16", "EsimdGdnDeltaReplay4FastBf16", "EsimdGdnDeltaReplayMblk4FastBf16",
+    "EsimdInt8G128Gemm8x16Inj", "EsimdInt8G128Gemm16x16Inj", "EsimdInt8G128Gemm32x16Inj", "EsimdGrUpMixInt8G128_8x16Batched",
 ]
 
 def main():
