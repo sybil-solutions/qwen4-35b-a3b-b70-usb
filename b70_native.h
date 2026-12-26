@@ -35,6 +35,7 @@ typedef struct {
 struct B70Kernel {
   char     name[96];
   uint64_t isa_va;
+  uint32_t isa_off;
   uint64_t const_va;
   uint32_t simd;
   uint32_t inline_size;

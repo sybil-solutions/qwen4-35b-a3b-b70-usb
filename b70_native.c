@@ -156,6 +156,9 @@ struct B70Ctx {
   uint64_t rec_bb_off;
   B70Buf   rec_ind_arena; // in low VA (< 4 GiB) for IndirectDataStartAddress!
   uint64_t rec_ind_off;
+  B70Buf   isa_arena;     // Climb 7B: Single contiguous 8 MiB ISA arena -> ZERO per-dispatch STATE_BASE_ADDRESS stalls!
+  uint64_t isa_arena_off;
+  int      shared_isa;
   int      recording;
   uint64_t rec_ind_start;
 
@@ -819,6 +822,8 @@ B70Ctx *b70_open(const char *libusb_path, int reset_gt) {
   c->skip_d2h_fence = (senv && senv[0] == '0') ? 0 : 1;
   const char *renv = getenv("B70_RING_FIFO");
   c->ring_fifo = (renv && renv[0] == '0') ? 0 : 1;
+  const char *ienv = getenv("B70_SHARED_ISA");
+  c->shared_isa = (ienv && ienv[0] == '0') ? 0 : 1;
   c->ring_tail = 0;
   c->last_bb_hi = 0xFFFFFFFFu;
 
@@ -1148,12 +1153,32 @@ B70Buf b70_alloc(B70Ctx *c, uint64_t size, int cached, int large) {
 
 int b70_register_kernel(B70Ctx *c, B70Kernel *k, const void *isa_bytes, size_t isa_len) {
   // Always include a +4 KiB zeroed guard page after ISA so Xe2 instruction prefetch never hits an unmapped page!
+  uint64_t need = (isa_len + PAGE + PAGE - 1ULL) & ~(PAGE - 1ULL);
+  if (c->shared_isa) {
+    const uint64_t ISA_ARENA_SZ = 8ULL << 20;
+    if (c->isa_arena.size == 0) {
+      c->isa_arena = b70_alloc(c, ISA_ARENA_SZ, 1, 1);
+      c->isa_arena_off = 0;
+    }
+    if (c->isa_arena_off + need <= c->isa_arena.size) {
+      uint64_t off = c->isa_arena_off;
+      uint8_t *tmp = (uint8_t *)calloc(1, need);
+      memcpy(tmp, isa_bytes, isa_len);
+      int rc = b70_vwrite(c, c->isa_arena.vram + off, tmp, need);
+      free(tmp);
+      k->isa_va  = c->isa_arena.va;
+      k->isa_off = (uint32_t)off;
+      c->isa_arena_off = off + need;
+      return rc;
+    }
+  }
   B70Buf b = b70_alloc(c, isa_len + PAGE, 1, 0);
   uint8_t *tmp = (uint8_t *)calloc(1, b.size);
   memcpy(tmp, isa_bytes, isa_len);
   int rc = b70_vwrite(c, b.vram, tmp, b.size);
   free(tmp);
-  k->isa_va = b.va;
+  k->isa_va  = b.va;
+  k->isa_off = 0;
   return rc;
 }
 
@@ -1338,10 +1363,13 @@ int b70_batch_dispatch(B70Ctx *c, const B70Kernel *k,
     const char *se = getenv("B70_SYSTOLIC_ALL");
     systolic_all = (se && se[0] == '0') ? 0 : 1;
   }
-  if (k->simd == 1 && (strstr(k->name, "Dpas") != NULL || strstr(k->name, "dpas") != NULL || strstr(k->name, "gr_up") != NULL ||
+  if (k->simd == 1 && (strstr(k->name, "Dpas") != NULL || strstr(k->name, "dpas") != NULL ||
+                       strstr(k->name, "gr_up") != NULL || strstr(k->name, "GrUpMix") != NULL ||
                        (systolic_all && (strstr(k->name, "Gemm") != NULL || strstr(k->name, "MhcBf16PreMixSq") != NULL ||
                                          strstr(k->name, "MoeK3GuMB") != NULL || strstr(k->name, "MoeK3DownMB") != NULL ||
                                          strstr(k->name, "MoeK3GuGrp") != NULL || strstr(k->name, "MoeK3DownGrp") != NULL ||
+                                         strstr(k->name, "MoeK4GuMB") != NULL || strstr(k->name, "MoeK4DownMB") != NULL ||
+                                         strstr(k->name, "MoeK4GuGrp") != NULL || strstr(k->name, "MoeK4DownGrp") != NULL ||
                                          strstr(k->name, "MoeQ") != NULL))))
     put_bits(dw, 14, 14, 1u); // SystolicModeEnable = 1 for ALL Xe2 XMX DPAS kernels!
   put_bits(dw, 18, 23, 2);
@@ -1366,7 +1394,10 @@ int b70_batch_dispatch(B70Ctx *c, const B70Kernel *k,
   put_bits(dw, B + 224, B + 255, gy);
   put_bits(dw, B + 256, B + 287, gz);
   const int IDD = B + 576;
-  if (hw_ids) put_bits(dw, IDD + 6, IDD + 31, k->skip >> 6);
+  {
+    uint32_t ksp = k->isa_off + (hw_ids ? k->skip : 0u);
+    if (ksp) put_bits(dw, IDD + 6, IDD + 31, ksp >> 6);
+  }
   if (k->simd == 1) put_bits(dw, IDD + 82, IDD + 82, 1u); // SingleProgramFlow = 1 for ESIMD!
   put_bits(dw, IDD + 160, IDD + 169, nthreads);
   for (int j = 0; j < 8; ++j) {

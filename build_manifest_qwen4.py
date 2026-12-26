@@ -155,6 +155,7 @@ ESIMD_KERNELS = [
     "EsimdGrUpMix2D32x16", "EsimdGrUpMix2D8x16", "EsimdGrUpMix2D8x16Split",
     "EsimdGdnDeltaPrefill4Fast", "EsimdGdnDeltaMblk4Fast", "EsimdGdnDeltaReplay4Fast", "EsimdGdnDeltaReplayMblk4Fast",
     "EsimdIdxScoreDpas8x16H4F16", "EsimdQsaAttnGqa8Dpas",
+    "EsimdQ8Gemm8x16", "EsimdQ8Gemm32x32", "EsimdGrUpMixQ8_8x16", "EsimdGrUpMixQ8_32x16",
 ]
 
 def main():

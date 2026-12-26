@@ -1716,6 +1716,269 @@ extern "C" void launch_##NAME(sycl::queue& q, const NAME& k) { \
   q.parallel_for<NAME>(sycl::nd_range<1>(1, 1), k); \
 }
 
+// =========================================================================
+// 9. Climb 7: Contiguous VNNI-Packed Per-Row Q8 (INT8) XMX GEMM & GR Up-Mix
+//    Cuts 81x HC (680->340 MB) & 5x DFlash2 (250->125 MB) VRAM & BW in HALF!
+//    W_q8 layout: [N/16, K/16, 256] int8_t (exact XMX B-tile VNNI order:
+//      idx = (d*16 + r)*2 + p for d=0..7, r=0..15, p=0..1; K % 32 == 0, N % 16 == 0)
+//    W_sc layout: [N] float (per-row scale)
+// =========================================================================
+struct EsimdQ8Gemm8x16 {
+  const int8_t* W_q8; const float* W_sc; const fp16* X; float* Y;
+  int M, K_dim, N_dim, act_mode; float scale; int P_split;
+
+  template <int RC>
+  static ESIMD_INLINE void run_rc(
+      const int8_t* W_q8, const float* W_sc, const fp16* X, float* Y,
+      int M, int K_dim, int N_dim, int act_mode, float scale, int P_split,
+      int nt, int pid) {
+    int n0 = nt * 16;
+    int tk_tot = K_dim >> 4;
+    int k32_tot = K_dim >> 5;
+    int kt0 = ((k32_tot * pid) / P_split) << 1;
+    int kt1 = ((k32_tot * (pid + 1)) / P_split) << 1;
+
+    const unsigned k_bytes_m1 = (unsigned)(K_dim * 2 - 1);
+    const unsigned m_rows_m1  = (unsigned)(M - 1);
+    const int8_t* wp_base = W_q8 + (size_t)nt * (size_t)tk_tot * 256u;
+
+    simd<float, RC * 16> acc = 0.0f;
+    for (int kt = kt0; kt < kt1; kt += 2) {
+      int k0 = kt << 4;
+      const int8_t* wp = wp_base + (size_t)kt * 256u;
+      simd<int8_t, 256> bi0 = block_load<int8_t, 256>(wp);
+      simd<int8_t, 256> bi1 = block_load<int8_t, 256>(wp + 256u);
+      simd<fp16, 256> B0 = convert<fp16>(bi0);
+      simd<fp16, 256> B1 = convert<fp16>(bi1);
+      if constexpr (RC == 1) {
+        simd<fp16, 32> A01 = block_load<fp16, 32>(X + k0);
+        acc = xmx::dpas<8, 1, float, float, fp16, fp16>(acc, B0, A01.template select<16, 1>(0).read());
+        acc = xmx::dpas<8, 1, float, float, fp16, fp16>(acc, B1, A01.template select<16, 1>(16).read());
+      } else {
+        simd<fp16, 256> A01 = exp_esimd::lsc_load_2d<fp16, 16, 8, 2, false, false>(X, k_bytes_m1, m_rows_m1, k_bytes_m1, k0, 0);
+        acc = xmx::dpas<8, RC, float, float, fp16, fp16>(acc, B0, A01.template select<RC * 16, 1>(0).read());
+        acc = xmx::dpas<8, RC, float, float, fp16, fp16>(acc, B1, A01.template select<RC * 16, 1>(128).read());
+      }
+    }
+    simd<float, 16> sc = block_load<float, 16>(W_sc + n0);
+    if (P_split == 1) sc *= scale;
+    float* Ydst = Y + (size_t)pid * (size_t)M * (size_t)N_dim;
+    int mrows = M; if (mrows > RC) mrows = RC;
+    for (int m = 0; m < mrows; ++m) {
+      simd<float, 16> v = acc.template select<16, 1>(m * 16) * sc;
+      if (P_split == 1) {
+        if (act_mode == 1)      v = v / (1.0f + sycl::ext::intel::esimd::exp(-v));
+        else if (act_mode == 2) v = 1.0f / (1.0f + sycl::ext::intel::esimd::exp(-v));
+        else if (act_mode == 3) v = 2.0f / (1.0f + sycl::ext::intel::esimd::exp(-v));
+      }
+      block_store<float, 16>(Ydst + (size_t)m * N_dim + n0, v);
+    }
+  }
+
+  void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+    int id = it.get_global_id(0);
+    int n_tiles = N_dim >> 4;
+    int nt  = id % n_tiles;
+    int pid = id / n_tiles;
+    if (pid >= P_split) return;
+    if (M == 1)      run_rc<1>(W_q8, W_sc, X, Y, M, K_dim, N_dim, act_mode, scale, P_split, nt, pid);
+    else if (M <= 4) run_rc<4>(W_q8, W_sc, X, Y, M, K_dim, N_dim, act_mode, scale, P_split, nt, pid);
+    else             run_rc<8>(W_q8, W_sc, X, Y, M, K_dim, N_dim, act_mode, scale, P_split, nt, pid);
+  }
+};
+
+struct EsimdQ8Gemm32x32 {
+  const int8_t* W_q8; const float* W_sc; const fp16* X; float* Y;
+  int M, K_dim, N_dim, act_mode; float scale; int P_split;
+  void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+    int id = it.get_global_id(0);
+    int n_tiles32 = N_dim >> 5;
+    int m_blks = (M + 31) >> 5;
+    int nt32 = id % n_tiles32;
+    int rem  = id / n_tiles32;
+    int mb   = rem % m_blks;
+    int pid  = rem / m_blks;
+    int n0 = nt32 * 32;
+    int m0 = mb * 32;
+    if (m0 >= M || n0 >= N_dim || pid >= P_split) return;
+    int mrows = M - m0; if (mrows > 32) mrows = 32;
+
+    int tk_tot = K_dim >> 4;
+    int k32_tot = K_dim >> 5;
+    int kt0 = ((k32_tot * pid) / P_split) << 1;
+    int kt1 = ((k32_tot * (pid + 1)) / P_split) << 1;
+
+    const unsigned k_bytes_m1 = (unsigned)(K_dim * 2 - 1);
+    const unsigned m_rows_m1  = (unsigned)(M - 1);
+    const int8_t* wp0_base = W_q8 + (size_t)(nt32 * 2 + 0) * (size_t)tk_tot * 256u;
+    const int8_t* wp1_base = W_q8 + (size_t)(nt32 * 2 + 1) * (size_t)tk_tot * 256u;
+
+    simd<float, 32 * 32> acc = 0.0f;
+    for (int kt = kt0; kt < kt1; kt += 2) {
+      int k0 = kt << 4;
+      simd<fp16, 256> B00 = convert<fp16>(block_load<int8_t, 256>(wp0_base + (size_t)kt * 256u));
+      simd<fp16, 256> B10 = convert<fp16>(block_load<int8_t, 256>(wp0_base + (size_t)(kt + 1) * 256u));
+      simd<fp16, 256> B01 = convert<fp16>(block_load<int8_t, 256>(wp1_base + (size_t)kt * 256u));
+      simd<fp16, 256> B11 = convert<fp16>(block_load<int8_t, 256>(wp1_base + (size_t)(kt + 1) * 256u));
+      for (int rb = 0; rb < 4; ++rb) {
+        int rbase = rb * 8;
+        if (rbase >= mrows) break;
+        simd<fp16, 256> A01 = exp_esimd::lsc_load_2d<fp16, 16, 8, 2, false, false>(X, k_bytes_m1, m_rows_m1, k_bytes_m1, k0, m0 + rbase);
+        simd<fp16, 128> A0 = A01.template select<128, 1>(0);
+        simd<fp16, 128> A1 = A01.template select<128, 1>(128);
+        {
+          auto c = acc.template select<128, 1>(rbase * 16);
+          simd<float, 128> t = xmx::dpas<8, 8, float, float, fp16, fp16>(simd<float, 128>(c), B00, A0);
+          c = xmx::dpas<8, 8, float, float, fp16, fp16>(t, B10, A1);
+        }
+        {
+          auto c = acc.template select<128, 1>((32 + rbase) * 16);
+          simd<float, 128> t = xmx::dpas<8, 8, float, float, fp16, fp16>(simd<float, 128>(c), B01, A0);
+          c = xmx::dpas<8, 8, float, float, fp16, fp16>(t, B11, A1);
+        }
+      }
+    }
+    simd<float, 16> sc0 = block_load<float, 16>(W_sc + n0);
+    simd<float, 16> sc1 = block_load<float, 16>(W_sc + n0 + 16);
+    if (P_split == 1) { sc0 *= scale; sc1 *= scale; }
+    float* Ydst = Y + (size_t)pid * (size_t)M * (size_t)N_dim;
+    for (int m = 0; m < mrows; ++m) {
+      simd<float, 16> v0 = acc.template select<16, 1>(m * 16) * sc0;
+      simd<float, 16> v1 = acc.template select<16, 1>((32 + m) * 16) * sc1;
+      if (P_split == 1) {
+        if (act_mode == 1) {
+          v0 = v0 / (1.0f + sycl::ext::intel::esimd::exp(-v0));
+          v1 = v1 / (1.0f + sycl::ext::intel::esimd::exp(-v1));
+        } else if (act_mode == 2) {
+          v0 = 1.0f / (1.0f + sycl::ext::intel::esimd::exp(-v0));
+          v1 = 1.0f / (1.0f + sycl::ext::intel::esimd::exp(-v1));
+        } else if (act_mode == 3) {
+          v0 = 2.0f / (1.0f + sycl::ext::intel::esimd::exp(-v0));
+          v1 = 2.0f / (1.0f + sycl::ext::intel::esimd::exp(-v1));
+        }
+      }
+      block_store<float, 16>(Ydst + (size_t)(m0 + m) * N_dim + n0,      v0);
+      block_store<float, 16>(Ydst + (size_t)(m0 + m) * N_dim + n0 + 16, v1);
+    }
+  }
+};
+
+struct EsimdGrUpMixQ8_8x16 {
+  const int8_t* hc_up_q8; // [512, 16, 256] int8_t (8192/16 x 256/16)
+  const float*  hc_up_sc; // [8192] float
+  const fp16*   t256_f16; // [M, 256] fp16
+  const fp16*   normed_f16; // [M, 8192] fp16
+  fp16*         mixed_out;  // [M, 2048] fp16
+  int M;
+
+  template <int RC>
+  static ESIMD_INLINE void run_rc(
+      const int8_t* hc_up_q8, const float* hc_up_sc,
+      const fp16* t256_f16, const fp16* normed_f16, fp16* mixed_out, int M, int nt) {
+    int d0 = nt * 16;
+    int mrows = M; if (mrows > RC) mrows = RC;
+    const unsigned k_bytes_m1 = 256u * 2u - 1u;
+    const unsigned m_rows_m1  = (unsigned)(M - 1);
+
+    simd<float, RC * 16> out_sum = 0.0f;
+    for (int h = 0; h < 4; ++h) {
+      int row_w = h * 2048 + d0;
+      int n_tile = row_w >> 4;
+      const int8_t* wp_base = hc_up_q8 + (size_t)n_tile * 16u * 256u;
+      simd<float, RC * 16> acc = 0.0f;
+      for (int kt = 0; kt < 16; kt += 2) {
+        int k0 = kt << 4;
+        simd<fp16, 256> B0 = convert<fp16>(block_load<int8_t, 256>(wp_base + (size_t)kt * 256u));
+        simd<fp16, 256> B1 = convert<fp16>(block_load<int8_t, 256>(wp_base + (size_t)(kt + 1) * 256u));
+        if constexpr (RC == 1) {
+          simd<fp16, 32> A01 = block_load<fp16, 32>(t256_f16 + k0);
+          acc = xmx::dpas<8, 1, float, float, fp16, fp16>(acc, B0, A01.template select<16, 1>(0).read());
+          acc = xmx::dpas<8, 1, float, float, fp16, fp16>(acc, B1, A01.template select<16, 1>(16).read());
+        } else {
+          simd<fp16, 256> A01 = exp_esimd::lsc_load_2d<fp16, 16, 8, 2, false, false>(t256_f16, k_bytes_m1, m_rows_m1, k_bytes_m1, k0, 0);
+          acc = xmx::dpas<8, RC, float, float, fp16, fp16>(acc, B0, A01.template select<RC * 16, 1>(0).read());
+          acc = xmx::dpas<8, RC, float, float, fp16, fp16>(acc, B1, A01.template select<RC * 16, 1>(128).read());
+        }
+      }
+      simd<float, 16> sc = block_load<float, 16>(hc_up_sc + row_w);
+      for (int m = 0; m < mrows; ++m) {
+        simd<float, 16> v = acc.template select<16, 1>(m * 16) * sc;
+        simd<float, 16> sig = 1.0f / (1.0f + sycl::ext::intel::esimd::exp(-v));
+        simd<float, 16> nf = convert<float>(block_load<fp16, 16>(normed_f16 + (size_t)m * 8192u + (size_t)row_w));
+        auto os = out_sum.template select<16, 1>(m * 16);
+        os = simd<float, 16>(os) + sig * nf;
+      }
+    }
+    for (int m = 0; m < mrows; ++m) {
+      simd<float, 16> v = out_sum.template select<16, 1>(m * 16) * 0.25f;
+      block_store<fp16, 16>(mixed_out + (size_t)m * 2048u + d0, convert<fp16>(v));
+    }
+  }
+
+  void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+    int nt = it.get_global_id(0);
+    if (nt >= 128) return;
+    if (M == 1)      run_rc<1>(hc_up_q8, hc_up_sc, t256_f16, normed_f16, mixed_out, M, nt);
+    else if (M <= 4) run_rc<4>(hc_up_q8, hc_up_sc, t256_f16, normed_f16, mixed_out, M, nt);
+    else             run_rc<8>(hc_up_q8, hc_up_sc, t256_f16, normed_f16, mixed_out, M, nt);
+  }
+};
+
+struct EsimdGrUpMixQ8_32x16 {
+  const int8_t* hc_up_q8;   // [512, 16, 256] int8_t
+  const float*  hc_up_sc;   // [8192] float
+  const fp16*   t256_f16;   // [M, 256] fp16
+  const fp16*   normed_f16; // [M, 8192] fp16
+  fp16*         mixed_out;  // [M, 2048] fp16
+  int M;
+  void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+    int id = it.get_global_id(0);
+    int nt = id & 127;
+    int mb = id >> 7;
+    int d0 = nt * 16;
+    int m0 = mb * 32;
+    if (m0 >= M) return;
+    int mrows = M - m0; if (mrows > 32) mrows = 32;
+    const unsigned k_bytes_m1 = 256u * 2u - 1u;
+    const unsigned m_rows_m1  = (unsigned)(M - 1);
+
+    simd<float, 32 * 16> out_sum = 0.0f;
+    for (int h = 0; h < 4; ++h) {
+      int row_w = h * 2048 + d0;
+      int n_tile = row_w >> 4;
+      const int8_t* wp_base = hc_up_q8 + (size_t)n_tile * 16u * 256u;
+      simd<float, 32 * 16> acc = 0.0f;
+      for (int kt = 0; kt < 16; kt += 2) {
+        int k0 = kt << 4;
+        simd<fp16, 256> B0 = convert<fp16>(block_load<int8_t, 256>(wp_base + (size_t)kt * 256u));
+        simd<fp16, 256> B1 = convert<fp16>(block_load<int8_t, 256>(wp_base + (size_t)(kt + 1) * 256u));
+        for (int rb = 0; rb < 4; ++rb) {
+          int rbase = rb * 8;
+          if (rbase >= mrows) break;
+          simd<fp16, 256> A01 = exp_esimd::lsc_load_2d<fp16, 16, 8, 2, false, false>(t256_f16, k_bytes_m1, m_rows_m1, k_bytes_m1, k0, m0 + rbase);
+          simd<fp16, 128> A0 = A01.template select<128, 1>(0);
+          simd<fp16, 128> A1 = A01.template select<128, 1>(128);
+          auto c = acc.template select<128, 1>(rbase * 16);
+          simd<float, 128> t = xmx::dpas<8, 8, float, float, fp16, fp16>(simd<float, 128>(c), B0, A0);
+          c = xmx::dpas<8, 8, float, float, fp16, fp16>(t, B1, A1);
+        }
+      }
+      simd<float, 16> sc = block_load<float, 16>(hc_up_sc + row_w);
+      for (int m = 0; m < mrows; ++m) {
+        simd<float, 16> v = acc.template select<16, 1>(m * 16) * sc;
+        simd<float, 16> sig = 1.0f / (1.0f + sycl::ext::intel::esimd::exp(-v));
+        simd<float, 16> nf = convert<float>(block_load<fp16, 16>(normed_f16 + (size_t)(m0 + m) * 8192u + (size_t)row_w));
+        auto os = out_sum.template select<16, 1>(m * 16);
+        os = simd<float, 16>(os) + sig * nf;
+      }
+    }
+    for (int m = 0; m < mrows; ++m) {
+      simd<float, 16> v = out_sum.template select<16, 1>(m * 16) * 0.25f;
+      block_store<fp16, 16>(mixed_out + (size_t)(m0 + m) * 2048u + d0, convert<fp16>(v));
+    }
+  }
+};
+
 #ifdef K_EsimdHadInBatch
 REGISTER_K(EsimdHadInBatch)
 #endif
@@ -1862,4 +2125,16 @@ REGISTER_K(EsimdIdxScoreDpas8x16H4F16)
 #endif
 #ifdef K_EsimdQsaAttnGqa8Dpas
 REGISTER_K(EsimdQsaAttnGqa8Dpas)
+#endif
+#ifdef K_EsimdQ8Gemm8x16
+REGISTER_K(EsimdQ8Gemm8x16)
+#endif
+#ifdef K_EsimdQ8Gemm32x32
+REGISTER_K(EsimdQ8Gemm32x32)
+#endif
+#ifdef K_EsimdGrUpMixQ8_8x16
+REGISTER_K(EsimdGrUpMixQ8_8x16)
+#endif
+#ifdef K_EsimdGrUpMixQ8_32x16
+REGISTER_K(EsimdGrUpMixQ8_32x16)
 #endif
