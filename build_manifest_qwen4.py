@@ -112,7 +112,7 @@ CL_KERNELS = [
     "gdn_conv_silu_batch", "gdn_conv_silu_pf", "gdn_conv_state_save", "gdn_pre_norm_ab_pf",
     "gdn_delta_norm_batch_fast", "gdn_rmsnorm_gate_batch",
     "gdn_rmsnorm_gate_had_blk", "gdn_conv_silu_prenorm_batch", "gdn_conv_silu_prenorm_mblk",
-    "gdn_conv_replay_batch", "gdn_delta_replay_batch",
+    "gdn_conv_replay_batch", "gdn_conv_replay_prenorm_batch", "gdn_delta_replay_batch",
     "gdn_conv_silu_multi", "gdn_delta_norm_multi",
     "qsa_norm_rope_kv_q8_batch", "qsa_kv_only_q8_batch",
     "qsa_idx_qk_update_ring", "qsa_idx_pool_blocks_ring",
@@ -134,7 +134,7 @@ CL_KERNELS = [
     "copy_slots_u4",
     "ple_dilated_conv_add_mblk", "ple_conv_replay_mblk",
     "gdn_conv_silu_mblk", "gdn_delta_norm_mblk",
-    "gdn_conv_replay_mblk", "gdn_delta_replay_mblk",
+    "gdn_conv_replay_mblk", "gdn_conv_replay_prenorm_mblk", "gdn_delta_replay_mblk",
     "qsa_norm_rope_kv_q8_mblk", "qsa_causal_attn_q8_mblk_split",
     "df2_prepare_mblk_ids", "df2_qk_norm_rope_kv_mblk", "df2_swa_attn_split_mblk",
     "ple_dilated_conv_add_mblk_wr", "gdn_conv_silu_prenorm_mblk_wr", "gather_last_streams_mblk",
@@ -151,6 +151,9 @@ CL_KERNELS = [
     "quant_f16_to_q4_g32_w", "quant_f16_to_i8_g32_x", "df2_rmsnorm_f16_p",
     "df2_grouped_conv_f16_prep_p", "df2_conv_res_rmsnorm_f16_p",
     "gdn_rmsnorm_gate_f16_am", "qsa_split_combine_am", "quant_f16_to_i8_from_am", "quant_f16_to_i8_g128_xt",
+    "df2_qk_norm_rope_kv_p", "gdn_conv_advance_batch", "gdn_conv_advance_mblk",
+    "quant_f16_am_blk", "df2_swiglu_f16_am_p", "df2_swac_f16_am", "df2_conv_prep_f16_am_p",
+    "df2_conv_res_ss_am_p", "df2_rmsnorm_ss_am_p", "df2_rmsnorm_from_ss_am_i8",
 ]
 
 ESIMD_KERNELS = [
@@ -178,7 +181,7 @@ ESIMD_KERNELS = [
     "EsimdQ8G128Gemm8x16Inj", "EsimdQ8G128Gemm16x16Inj", "EsimdQ8G128Gemm32x16Inj", "EsimdGrUpMixQ8G128_8x16Batched",
     "EsimdGdnDeltaPrefill4FastBf16", "EsimdGdnDeltaMblk4FastBf16", "EsimdGdnDeltaReplay4FastBf16", "EsimdGdnDeltaReplayMblk4FastBf16",
     "EsimdInt8G128Gemm8x16Inj", "EsimdInt8G128Gemm16x16Inj", "EsimdInt8G128Gemm32x16Inj", "EsimdGrUpMixInt8G128_8x16Batched",
-    "EsimdGdnDeltaMblk4FastBf16Wr", "EsimdReduceSiluI8Inj",
+    "EsimdGdnDeltaMblk4FastBf16Wr", "EsimdGdnDeltaCommit4Bf16", "EsimdGdnDeltaCommitMblk4Bf16", "EsimdReduceSiluI8Inj",
     "EsimdInt82DGemm8x16Inj", "EsimdInt82DGemm16x16Inj", "EsimdInt82DGemm32x16Inj", "EsimdGrUpMixInt82D8x16Batched",
     "EsimdInt82DGemm8x16", "EsimdInt82DGemm16x16", "EsimdInt82DGemm32x16",
     "EsimdHadInDual", "EsimdDpasK8MB16", "EsimdDpasK8MB32NT2", "EsimdDpasK5MB32NT2", "EsimdGrUpMixInt82D32x16Batched",

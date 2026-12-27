@@ -134,6 +134,8 @@ KERNELS = [
     "EsimdQ4G128Gemm8x32F16",
     "EsimdQ4G128Gemm16x32F16",
     "EsimdQ4G128Gemm32x32F16",
+    "EsimdGdnDeltaCommit4Bf16",
+    "EsimdGdnDeltaCommitMblk4Bf16",
 ]
 
 def main():

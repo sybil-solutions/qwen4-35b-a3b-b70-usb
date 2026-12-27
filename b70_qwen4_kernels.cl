@@ -790,8 +790,8 @@ __kernel void gdn_conv_silu_batch(
 {
   uint c = get_global_id(0);
   if (c >= GDN_QKV) return;
-  __global const ushort *w = conv_w_bf16 + c * 4u;
-  float w0 = bf16_to_f32(w[0]), w1 = bf16_to_f32(w[1]), w2 = bf16_to_f32(w[2]), w3 = bf16_to_f32(w[3]);
+  ushort4 w4 = vload4(0, conv_w_bf16 + c * 4u);
+  float w0 = bf16_to_f32(w4.x), w1 = bf16_to_f32(w4.y), w2 = bf16_to_f32(w4.z), w3 = bf16_to_f32(w4.w);
   float s0 = conv_state[0u * GDN_QKV + c];
   float s1 = conv_state[1u * GDN_QKV + c];
   float s2 = conv_state[2u * GDN_QKV + c];
@@ -929,9 +929,8 @@ __kernel void gdn_rmsnorm_gate_batch(
   size_t off = (size_t)m * GDN_V + vh * 128u + lane * 4u;
   float4 v = vload4(0, out_raw_m + off);
   float rstd = rsqrt(sg32_sum(dot(v, v)) * (1.0f / 128.0f) + 1e-6f);
-  float4 nw = (float4)(
-    bf16_to_f32(norm_w_bf16[lane * 4u + 0u]), bf16_to_f32(norm_w_bf16[lane * 4u + 1u]),
-    bf16_to_f32(norm_w_bf16[lane * 4u + 2u]), bf16_to_f32(norm_w_bf16[lane * 4u + 3u]));
+  ushort4 nw4 = vload4(0, norm_w_bf16 + lane * 4u);
+  float4 nw = (float4)(bf16_to_f32(nw4.x), bf16_to_f32(nw4.y), bf16_to_f32(nw4.z), bf16_to_f32(nw4.w));
   float4 zv = vload4(0, z_in_m + off);
   float4 sg = (float4)(1.0f) / ((float4)(1.0f) + native_exp(-zv));
   vstore4(convert_half4(v * rstd * nw * sg), 0, out_fp16_m + off);
@@ -975,6 +974,7 @@ __attribute__((intel_reqd_sub_group_size(32)))
 __kernel void gdn_conv_silu_prenorm_batch(
     __global const float *qkv_in_m, __global float *conv_state,
     __global const ushort *conv_w_bf16, __global float *qkv_out_m,
+    __global const float *b_in_m, __global const float *a_in_m,
     __global float *b_m, __global float *a_m,
     __global const ushort *dt_bias, __global const ushort *a_log, int M, int write_cs)
 {
@@ -985,8 +985,8 @@ __kernel void gdn_conv_silu_prenorm_batch(
     float ea   = exp(bf16_to_f32(a_log[lane]));
     for (int m = 0; m < M; ++m) {
       size_t idx = (size_t)m * GDN_VH + lane;
-      b_m[idx] = 1.0f / (1.0f + exp(-b_m[idx]));
-      float av = a_m[idx] + dt_b;
+      b_m[idx] = 1.0f / (1.0f + exp(-b_in_m[idx]));
+      float av = a_in_m[idx] + dt_b;
       float sp = (av > 20.0f) ? av : log(1.0f + exp(av));
       a_m[idx] = exp(-sp * ea);
     }
@@ -998,11 +998,11 @@ __kernel void gdn_conv_silu_prenorm_batch(
   float4 s2 = vload4(0, conv_state + 2u * GDN_QKV + c0);
   float4 w0, w1, w2, w3;
   {
-    __global const ushort *wp = conv_w_bf16 + c0 * 4u;
-    w0 = (float4)(bf16_to_f32(wp[0]),  bf16_to_f32(wp[4]),  bf16_to_f32(wp[8]),  bf16_to_f32(wp[12]));
-    w1 = (float4)(bf16_to_f32(wp[1]),  bf16_to_f32(wp[5]),  bf16_to_f32(wp[9]),  bf16_to_f32(wp[13]));
-    w2 = (float4)(bf16_to_f32(wp[2]),  bf16_to_f32(wp[6]),  bf16_to_f32(wp[10]), bf16_to_f32(wp[14]));
-    w3 = (float4)(bf16_to_f32(wp[3]),  bf16_to_f32(wp[7]),  bf16_to_f32(wp[11]), bf16_to_f32(wp[15]));
+    ushort16 w16 = vload16(0, conv_w_bf16 + c0 * 4u);
+    w0 = (float4)(bf16_to_f32(w16.s0), bf16_to_f32(w16.s4), bf16_to_f32(w16.s8), bf16_to_f32(w16.sc));
+    w1 = (float4)(bf16_to_f32(w16.s1), bf16_to_f32(w16.s5), bf16_to_f32(w16.s9), bf16_to_f32(w16.sd));
+    w2 = (float4)(bf16_to_f32(w16.s2), bf16_to_f32(w16.s6), bf16_to_f32(w16.sa), bf16_to_f32(w16.se));
+    w3 = (float4)(bf16_to_f32(w16.s3), bf16_to_f32(w16.s7), bf16_to_f32(w16.sb), bf16_to_f32(w16.sf));
   }
   for (int m = 0; m < M; ++m) {
     size_t idx = (size_t)m * GDN_QKV + c0;
@@ -1029,6 +1029,7 @@ __attribute__((intel_reqd_sub_group_size(32)))
 __kernel void gdn_conv_silu_prenorm_mblk(
     __global const float *qkv_in_m, __global float *conv_pool,
     __global const ushort *conv_w_bf16, __global float *qkv_out_m,
+    __global const float *b_in_m, __global const float *a_in_m,
     __global float *b_m, __global float *a_m,
     __global const ushort *dt_bias, __global const ushort *a_log,
     __global const int *slot_arr, int B)
@@ -1042,8 +1043,8 @@ __kernel void gdn_conv_silu_prenorm_mblk(
     float ea   = exp(bf16_to_f32(a_log[lane]));
     for (int t = 0; t < B; ++t) {
       size_t idx = (size_t)(m0 + t) * GDN_VH + lane;
-      b_m[idx] = 1.0f / (1.0f + exp(-b_m[idx]));
-      float av = a_m[idx] + dt_b;
+      b_m[idx] = 1.0f / (1.0f + exp(-b_in_m[idx]));
+      float av = a_in_m[idx] + dt_b;
       float sp = (av > 20.0f) ? av : log(1.0f + exp(av));
       a_m[idx] = exp(-sp * ea);
     }
@@ -1057,11 +1058,11 @@ __kernel void gdn_conv_silu_prenorm_mblk(
   float4 s2 = vload4(0, cs + 2u * GDN_QKV + c0);
   float4 w0, w1, w2, w3;
   {
-    __global const ushort *wp = conv_w_bf16 + c0 * 4u;
-    w0 = (float4)(bf16_to_f32(wp[0]),  bf16_to_f32(wp[4]),  bf16_to_f32(wp[8]),  bf16_to_f32(wp[12]));
-    w1 = (float4)(bf16_to_f32(wp[1]),  bf16_to_f32(wp[5]),  bf16_to_f32(wp[9]),  bf16_to_f32(wp[13]));
-    w2 = (float4)(bf16_to_f32(wp[2]),  bf16_to_f32(wp[6]),  bf16_to_f32(wp[10]), bf16_to_f32(wp[14]));
-    w3 = (float4)(bf16_to_f32(wp[3]),  bf16_to_f32(wp[7]),  bf16_to_f32(wp[11]), bf16_to_f32(wp[15]));
+    ushort16 w16 = vload16(0, conv_w_bf16 + c0 * 4u);
+    w0 = (float4)(bf16_to_f32(w16.s0), bf16_to_f32(w16.s4), bf16_to_f32(w16.s8), bf16_to_f32(w16.sc));
+    w1 = (float4)(bf16_to_f32(w16.s1), bf16_to_f32(w16.s5), bf16_to_f32(w16.s9), bf16_to_f32(w16.sd));
+    w2 = (float4)(bf16_to_f32(w16.s2), bf16_to_f32(w16.s6), bf16_to_f32(w16.sa), bf16_to_f32(w16.se));
+    w3 = (float4)(bf16_to_f32(w16.s3), bf16_to_f32(w16.s7), bf16_to_f32(w16.sb), bf16_to_f32(w16.sf));
   }
   for (int t = 0; t < B; ++t) {
     size_t idx = (size_t)(m0 + t) * GDN_QKV + c0;
@@ -1086,11 +1087,21 @@ __kernel void gdn_conv_replay_batch(
 {
   uint c = get_global_id(0);
   if (c >= GDN_QKV) return;
-  __global const ushort *w = conv_w_bf16 + c * 4u;
-  float w0 = bf16_to_f32(w[0]), w1 = bf16_to_f32(w[1]), w2 = bf16_to_f32(w[2]), w3 = bf16_to_f32(w[3]);
   float s0 = conv_state_bak[0u * GDN_QKV + c];
   float s1 = conv_state_bak[1u * GDN_QKV + c];
   float s2 = conv_state_bak[2u * GDN_QKV + c];
+  if (c < 2048u) {
+    // Climb 31: Q[0..2047] is NEVER read by GDN delta replay -> advance conv_state ONLY!
+    for (int m = 0; m < n_keep; ++m) {
+      s0 = s1; s1 = s2; s2 = qkv_in_m[(size_t)m * GDN_QKV + c];
+    }
+    conv_state[0u * GDN_QKV + c] = s0;
+    conv_state[1u * GDN_QKV + c] = s1;
+    conv_state[2u * GDN_QKV + c] = s2;
+    return;
+  }
+  ushort4 w4 = vload4(0, conv_w_bf16 + c * 4u);
+  float w0 = bf16_to_f32(w4.x), w1 = bf16_to_f32(w4.y), w2 = bf16_to_f32(w4.z), w3 = bf16_to_f32(w4.w);
   for (int m = 0; m < n_keep; ++m) {
     size_t idx = (size_t)m * GDN_QKV + c;
     float s3 = qkv_in_m[idx];
@@ -1101,6 +1112,73 @@ __kernel void gdn_conv_replay_batch(
   conv_state[0u * GDN_QKV + c] = s0;
   conv_state[1u * GDN_QKV + c] = s1;
   conv_state[2u * GDN_QKV + c] = s2;
+}
+
+// Climb 32: Zero-Transcendental 65-WG GDN Conv Replay + K L2-Norm + beta/g Pre-Compute (solo na=1..8)!
+//   Q[0..2047] (grp<16): conv_state advance ONLY (zero conv_w loads, zero exp, zero tmp_qkv_out writes!).
+//   K[2048..4095] (grp 16..31): vload16 conv_w + SiLU + L2-norm ONCE per K-head -> pairs with EsimdGdnDeltaCommit4Bf16!
+//   V[4096..8191] (grp 32..63): vload16 conv_w + SiLU -> pairs with EsimdGdnDeltaCommit4Bf16!
+//   grp==64: beta_h & g_h computed ONCE per V-head (eliminates 32x redundant exp/log/rsqrt inside ESIMD!).
+// Grid: (65, 1, 1), local: (32, 1, 1)
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void gdn_conv_replay_prenorm_batch(
+    __global const float *conv_state_bak, __global const float *qkv_in_m,
+    __global const ushort *conv_w_bf16, __global float *conv_state,
+    __global float *tmp_qkv_out, __global const float *b_in_m, __global const float *a_in_m,
+    __global float *b_out_m, __global float *a_out_m,
+    __global const ushort *dt_bias, __global const ushort *a_log, int n_keep)
+{
+  if (n_keep <= 0) return;
+  uint lane = get_local_id(0);
+  uint grp  = get_group_id(0);
+  if (grp == 64u) {
+    float dt_b = bf16_to_f32(dt_bias[lane]);
+    float ea   = exp(bf16_to_f32(a_log[lane]));
+    for (int m = 0; m < n_keep; ++m) {
+      size_t idx = (size_t)m * GDN_VH + lane;
+      b_out_m[idx] = 1.0f / (1.0f + exp(-b_in_m[idx]));
+      float av = a_in_m[idx] + dt_b;
+      float sp = (av > 20.0f) ? av : log(1.0f + exp(av));
+      a_out_m[idx] = exp(-sp * ea);
+    }
+    return;
+  }
+  uint c0 = grp * 128u + lane * 4u;
+  float4 s0 = vload4(0, conv_state_bak + 0u * GDN_QKV + c0);
+  float4 s1 = vload4(0, conv_state_bak + 1u * GDN_QKV + c0);
+  float4 s2 = vload4(0, conv_state_bak + 2u * GDN_QKV + c0);
+  if (grp < 16u) {
+    for (int m = 0; m < n_keep; ++m) {
+      s0 = s1; s1 = s2; s2 = vload4(0, qkv_in_m + (size_t)m * GDN_QKV + c0);
+    }
+    vstore4(s0, 0, conv_state + 0u * GDN_QKV + c0);
+    vstore4(s1, 0, conv_state + 1u * GDN_QKV + c0);
+    vstore4(s2, 0, conv_state + 2u * GDN_QKV + c0);
+    return;
+  }
+  float4 w0, w1, w2, w3;
+  {
+    ushort16 w16 = vload16(0, conv_w_bf16 + c0 * 4u);
+    w0 = (float4)(bf16_to_f32(w16.s0), bf16_to_f32(w16.s4), bf16_to_f32(w16.s8), bf16_to_f32(w16.sc));
+    w1 = (float4)(bf16_to_f32(w16.s1), bf16_to_f32(w16.s5), bf16_to_f32(w16.s9), bf16_to_f32(w16.sd));
+    w2 = (float4)(bf16_to_f32(w16.s2), bf16_to_f32(w16.s6), bf16_to_f32(w16.sa), bf16_to_f32(w16.se));
+    w3 = (float4)(bf16_to_f32(w16.s3), bf16_to_f32(w16.s7), bf16_to_f32(w16.sb), bf16_to_f32(w16.sf));
+  }
+  for (int m = 0; m < n_keep; ++m) {
+    size_t idx = (size_t)m * GDN_QKV + c0;
+    float4 s3 = vload4(0, qkv_in_m + idx);
+    float4 y  = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
+    y = y / ((float4)(1.0f) + exp(-y));
+    if (grp < 32u) {
+      float inv = rsqrt(sg32_sum(dot(y, y)) + 1e-6f);
+      y *= inv;
+    }
+    vstore4(y, 0, tmp_qkv_out + idx);
+    s0 = s1; s1 = s2; s2 = s3;
+  }
+  vstore4(s0, 0, conv_state + 0u * GDN_QKV + c0);
+  vstore4(s1, 0, conv_state + 1u * GDN_QKV + c0);
+  vstore4(s2, 0, conv_state + 2u * GDN_QKV + c0);
 }
 
 __attribute__((intel_reqd_sub_group_size(32)))
@@ -1159,8 +1237,8 @@ __kernel void gdn_conv_silu_multi(
 {
   uint c = get_global_id(0);
   if (c >= GDN_QKV) return;
-  __global const ushort *w = conv_w_bf16 + c * 4u;
-  float w0 = bf16_to_f32(w[0]), w1 = bf16_to_f32(w[1]), w2 = bf16_to_f32(w[2]), w3 = bf16_to_f32(w[3]);
+  ushort4 w4 = vload4(0, conv_w_bf16 + c * 4u);
+  float w0 = bf16_to_f32(w4.x), w1 = bf16_to_f32(w4.y), w2 = bf16_to_f32(w4.z), w3 = bf16_to_f32(w4.w);
   for (int m = 0; m < M; ++m) {
     int sl = slot_arr[m];
     __global float *cs = conv_state_all + (size_t)sl * (3ul * GDN_QKV);
@@ -3236,8 +3314,8 @@ __kernel void gdn_conv_silu_mblk(
   if (ch >= GDN_QKV) return;
   int sl = slot_arr[ci];
   __global float *cs = conv_pool + (size_t)sl * (3ul * GDN_QKV);
-  __global const ushort *w = conv_w_bf16 + ch * 4u;
-  float w0 = bf16_to_f32(w[0]), w1 = bf16_to_f32(w[1]), w2 = bf16_to_f32(w[2]), w3 = bf16_to_f32(w[3]);
+  ushort4 w4 = vload4(0, conv_w_bf16 + ch * 4u);
+  float w0 = bf16_to_f32(w4.x), w1 = bf16_to_f32(w4.y), w2 = bf16_to_f32(w4.z), w3 = bf16_to_f32(w4.w);
   float s0 = cs[0u * GDN_QKV + ch], s1 = cs[1u * GDN_QKV + ch], s2 = cs[2u * GDN_QKV + ch];
   int m0 = (int)ci * B;
   for (int t = 0; t < B; ++t) {
@@ -3323,10 +3401,18 @@ __kernel void gdn_conv_replay_mblk(
   int sl = slot_arr[ci];
   __global const float *cb = conv_bak_pool + (size_t)sl * (3ul * GDN_QKV);
   __global float       *cs = conv_pool     + (size_t)sl * (3ul * GDN_QKV);
-  __global const ushort *w = conv_w_bf16 + ch * 4u;
-  float w0 = bf16_to_f32(w[0]), w1 = bf16_to_f32(w[1]), w2 = bf16_to_f32(w[2]), w3 = bf16_to_f32(w[3]);
   float s0 = cb[0u * GDN_QKV + ch], s1 = cb[1u * GDN_QKV + ch], s2 = cb[2u * GDN_QKV + ch];
   int m0 = (int)ci * B;
+  if (ch < 2048u) {
+    // Climb 31: Q[0..2047] is NEVER read by GDN delta replay -> advance conv_pool ONLY!
+    for (int t = 0; t < na; ++t) {
+      s0 = s1; s1 = s2; s2 = rep_qkv_m[(size_t)(m0 + t) * GDN_QKV + ch];
+    }
+    cs[0u * GDN_QKV + ch] = s0; cs[1u * GDN_QKV + ch] = s1; cs[2u * GDN_QKV + ch] = s2;
+    return;
+  }
+  ushort4 w4 = vload4(0, conv_w_bf16 + ch * 4u);
+  float w0 = bf16_to_f32(w4.x), w1 = bf16_to_f32(w4.y), w2 = bf16_to_f32(w4.z), w3 = bf16_to_f32(w4.w);
   for (int t = 0; t < na; ++t) {
     size_t idx = (size_t)(m0 + t) * GDN_QKV + ch;
     float s3 = rep_qkv_m[idx];
@@ -3335,6 +3421,77 @@ __kernel void gdn_conv_replay_mblk(
     s0 = s1; s1 = s2; s2 = s3;
   }
   cs[0u * GDN_QKV + ch] = s0; cs[1u * GDN_QKV + ch] = s1; cs[2u * GDN_QKV + ch] = s2;
+}
+
+// Climb 32: Multi-Slot Zero-Transcendental 65*C-WG GDN Conv Replay + K L2-Norm + beta/g Pre-Compute!
+//   Pairs directly with EsimdGdnDeltaCommitMblk4Bf16 (eliminates 32x redundant exp/log/rsqrt per head!)
+// Grid: (65, C, 1), local: (32, 1, 1)
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void gdn_conv_replay_prenorm_mblk(
+    __global const float *conv_bak_pool, __global const float *rep_qkv_m,
+    __global const ushort *conv_w_bf16, __global float *conv_pool,
+    __global float *tmp_qkv_out, __global const float *b_in_m, __global const float *a_in_m,
+    __global float *b_out_m, __global float *a_out_m,
+    __global const ushort *dt_bias, __global const ushort *a_log,
+    __global const int *slot_arr, __global const int *nacc_arr, int B)
+{
+  uint lane = get_local_id(0);
+  uint grp  = get_group_id(0);
+  uint ci   = get_group_id(1);
+  int na    = nacc_arr[ci];
+  if (na <= 0) return;
+  int m0    = (int)ci * B;
+  if (grp == 64u) {
+    float dt_b = bf16_to_f32(dt_bias[lane]);
+    float ea   = exp(bf16_to_f32(a_log[lane]));
+    for (int t = 0; t < na; ++t) {
+      size_t idx = (size_t)(m0 + t) * GDN_VH + lane;
+      b_out_m[idx] = 1.0f / (1.0f + exp(-b_in_m[idx]));
+      float av = a_in_m[idx] + dt_b;
+      float sp = (av > 20.0f) ? av : log(1.0f + exp(av));
+      a_out_m[idx] = exp(-sp * ea);
+    }
+    return;
+  }
+  int sl = slot_arr[ci];
+  __global const float *cb = conv_bak_pool + (size_t)sl * (3ul * GDN_QKV);
+  __global float       *cs = conv_pool     + (size_t)sl * (3ul * GDN_QKV);
+  uint c0 = grp * 128u + lane * 4u;
+  float4 s0 = vload4(0, cb + 0u * GDN_QKV + c0);
+  float4 s1 = vload4(0, cb + 1u * GDN_QKV + c0);
+  float4 s2 = vload4(0, cb + 2u * GDN_QKV + c0);
+  if (grp < 16u) {
+    for (int t = 0; t < na; ++t) {
+      s0 = s1; s1 = s2; s2 = vload4(0, rep_qkv_m + (size_t)(m0 + t) * GDN_QKV + c0);
+    }
+    vstore4(s0, 0, cs + 0u * GDN_QKV + c0);
+    vstore4(s1, 0, cs + 1u * GDN_QKV + c0);
+    vstore4(s2, 0, cs + 2u * GDN_QKV + c0);
+    return;
+  }
+  float4 w0, w1, w2, w3;
+  {
+    ushort16 w16 = vload16(0, conv_w_bf16 + c0 * 4u);
+    w0 = (float4)(bf16_to_f32(w16.s0), bf16_to_f32(w16.s4), bf16_to_f32(w16.s8), bf16_to_f32(w16.sc));
+    w1 = (float4)(bf16_to_f32(w16.s1), bf16_to_f32(w16.s5), bf16_to_f32(w16.s9), bf16_to_f32(w16.sd));
+    w2 = (float4)(bf16_to_f32(w16.s2), bf16_to_f32(w16.s6), bf16_to_f32(w16.sa), bf16_to_f32(w16.se));
+    w3 = (float4)(bf16_to_f32(w16.s3), bf16_to_f32(w16.s7), bf16_to_f32(w16.sb), bf16_to_f32(w16.sf));
+  }
+  for (int t = 0; t < na; ++t) {
+    size_t idx = (size_t)(m0 + t) * GDN_QKV + c0;
+    float4 s3 = vload4(0, rep_qkv_m + idx);
+    float4 y  = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
+    y = y / ((float4)(1.0f) + exp(-y));
+    if (grp < 32u) {
+      float inv = rsqrt(sg32_sum(dot(y, y)) + 1e-6f);
+      y *= inv;
+    }
+    vstore4(y, 0, tmp_qkv_out + idx);
+    s0 = s1; s1 = s2; s2 = s3;
+  }
+  vstore4(s0, 0, cs + 0u * GDN_QKV + c0);
+  vstore4(s1, 0, cs + 1u * GDN_QKV + c0);
+  vstore4(s2, 0, cs + 2u * GDN_QKV + c0);
 }
 
 // 12g. Multi-Slot Block GDN DeltaNet Replay (skips slots with n_acc >= B!):
@@ -4776,9 +4933,8 @@ __kernel void gdn_rmsnorm_gate_i8(
   uint lane = get_local_id(0);
   uint m    = get_group_id(1);
   if ((int)m >= M) return;
-  float4 nw = (float4)(
-    bf16_to_f32(norm_w_bf16[lane * 4u + 0u]), bf16_to_f32(norm_w_bf16[lane * 4u + 1u]),
-    bf16_to_f32(norm_w_bf16[lane * 4u + 2u]), bf16_to_f32(norm_w_bf16[lane * 4u + 3u]));
+  ushort4 nw4 = vload4(0, norm_w_bf16 + lane * 4u);
+  float4 nw = (float4)(bf16_to_f32(nw4.x), bf16_to_f32(nw4.y), bf16_to_f32(nw4.z), bf16_to_f32(nw4.w));
   __global const float *op = out_raw_m + (size_t)m * GDN_V;
   __global const float *zp = z_in_m    + (size_t)m * GDN_V;
   __global half        *tp = tmp_f16   + (size_t)m * GDN_V;
@@ -4867,9 +5023,8 @@ __kernel void gdn_rmsnorm_gate_i8_g128(
   size_t off = (size_t)m * GDN_V + (size_t)vh * 128ul + (size_t)lane * 4ul;
   float4 v = vload4(0, out_raw_m + off);
   float rstd = rsqrt(sg32_sum(dot(v, v)) * (1.0f / 128.0f) + 1e-6f);
-  float4 nw = (float4)(
-    bf16_to_f32(norm_w_bf16[lane * 4u + 0u]), bf16_to_f32(norm_w_bf16[lane * 4u + 1u]),
-    bf16_to_f32(norm_w_bf16[lane * 4u + 2u]), bf16_to_f32(norm_w_bf16[lane * 4u + 3u]));
+  ushort4 nw4 = vload4(0, norm_w_bf16 + lane * 4u);
+  float4 nw = (float4)(bf16_to_f32(nw4.x), bf16_to_f32(nw4.y), bf16_to_f32(nw4.z), bf16_to_f32(nw4.w));
   float4 zv = vload4(0, z_in_m + off);
   float4 y  = v * rstd * nw / ((float4)(1.0f) + native_exp(-zv));
   float4 av = fabs(y);
@@ -5106,6 +5261,7 @@ __kernel void df2_grouped_conv_i8_p(
       acc += as_float8(intel_sub_group_block_read8((const __global uint *)(coef_part + (size_t)p * c_st + cbase + cblk)));
     intel_sub_group_block_write8((__global uint *)(coef_out + cbase + cblk), as_uint8(acc));
   }
+  sub_group_barrier(CLK_GLOBAL_MEM_FENCE);
   uint pos = m % (uint)block_size;
   uint half_sg = lane >> 4;
   __global const half *x0 = x_in + (size_t)m * H_DIM;
@@ -5484,6 +5640,7 @@ __kernel void df2_grouped_conv_f16_prep_p(
       acc += as_float8(intel_sub_group_block_read8((const __global uint *)(coef_part + (size_t)p * c_st + cbase + cblk)));
     intel_sub_group_block_write8((__global uint *)(coef_out + cbase + cblk), as_uint8(acc));
   }
+  sub_group_barrier(CLK_GLOBAL_MEM_FENCE);
   uint pos = m % (uint)block_size;
   uint half_sg = lane >> 4;
   __global const half *x0 = x_in + (size_t)m * H_DIM;
@@ -5581,9 +5738,8 @@ __kernel void gdn_rmsnorm_gate_f16_am(
   size_t off = (size_t)m * GDN_V + (size_t)vh * 128ul + (size_t)lane * 4ul;
   float4 v = vload4(0, out_raw_m + off);
   float rstd = rsqrt(sg32_sum(dot(v, v)) * (1.0f / 128.0f) + 1e-6f);
-  float4 nw = (float4)(
-    bf16_to_f32(norm_w_bf16[lane * 4u + 0u]), bf16_to_f32(norm_w_bf16[lane * 4u + 1u]),
-    bf16_to_f32(norm_w_bf16[lane * 4u + 2u]), bf16_to_f32(norm_w_bf16[lane * 4u + 3u]));
+  ushort4 nw4 = vload4(0, norm_w_bf16 + lane * 4u);
+  float4 nw = (float4)(bf16_to_f32(nw4.x), bf16_to_f32(nw4.y), bf16_to_f32(nw4.z), bf16_to_f32(nw4.w));
   float4 zv = vload4(0, z_in_m + off);
   half4  yh = convert_half4(v * rstd * nw / ((float4)(1.0f) + native_exp(-zv)));
   vstore4(yh, 0, tmp_f16 + off);
@@ -5618,14 +5774,14 @@ __kernel void qsa_split_combine_am(
       float w = native_exp2(part_ml[ml_idx] - m_max);
       l_tot += w * lp;
       __global const float *po = part_o + (((size_t)p * (size_t)M_sl + (size_t)ms) * QSA_QH + (size_t)qh) * 256ul;
-      acc = fma((float8)(w), vload8(lane, po), acc);
+      acc = fma((float8)(w), as_float8(intel_sub_group_block_read8((const __global uint *)po)), acc);
     }
   }
   uint m = (uint)q_off + ms;
   size_t goff = ((size_t)m * QSA_QH + (size_t)qh) * 256ul;
-  float8 gv = vload8(lane, g_in_m + goff);
+  float8 gv = as_float8(intel_sub_group_block_read8((const __global uint *)(g_in_m + goff)));
   half8  yh = convert_half8(acc * (1.0f / fmax(l_tot, 1e-20f)) / ((float8)(1.0f) + native_exp(-gv)));
-  vstore8(yh, lane, o_fp16_m + goff);
+  intel_sub_group_block_write_us8((__global ushort *)(o_fp16_m + goff), as_ushort8(yh));
   float8 av = fabs(convert_float8(yh));
   float4 m4 = fmax(av.lo, av.hi);
   float  am = sg32_max(fmax(fmax(m4.x, m4.y), fmax(m4.z, m4.w)));
@@ -5664,14 +5820,395 @@ __kernel void quant_f16_to_i8_g128_xt(
   uint lane = get_local_id(0);
   uint kg   = get_group_id(0);
   uint m    = get_group_id(1);
-  size_t off = (size_t)m * (size_t)K_dim + (size_t)kg * 128ul + (size_t)lane * 4ul;
-  float4 v  = convert_float4(vload4(0, x_f16 + off));
+  size_t base = (size_t)m * (size_t)K_dim + (size_t)kg * 128ul;
+  float4 v  = convert_float4(as_half4(intel_sub_group_block_read_us4((const __global ushort *)(x_f16 + base))));
   float4 av = fabs(v);
   float  am = sg32_max(fmax(fmax(av.x, av.y), fmax(av.z, av.w)));
   half sc_h = (half)((am > 1e-12f) ? (am * (1.0f / 127.0f)) : 0.0f);
   float sc_e = (float)sc_h;
   float isc  = (sc_e > 0.0f) ? (1.0f / sc_e) : 0.0f;
   if (lane == 0u) x_sc_t[(size_t)kg * (size_t)M_stride + (size_t)m] = sc_h;
-  char4 q = convert_char4(clamp(convert_int4_rte(v * isc), (int4)(-127), (int4)(127)));
-  vstore4(q, 0, x_i8 + off);
+  uchar4 q = as_uchar4(convert_char4(clamp(convert_int4_rte(v * isc), (int4)(-127), (int4)(127))));
+  intel_sub_group_block_write_uc4((__global uchar *)(x_i8 + base), q);
+}
+
+// 17a. Climb 21: Fused Split-K Reduce + Solo DFlash2 QK RMSNorm + NeoX RoPE + FP16 KV Store!
+//      Kills 15 k_df2_red + 5 barriers in solo C1 draft AND 10 k_df2_red + 1 barrier in solo ctx_append!
+//      Grid: mode==0 -> (2, M, 1), mode==1 -> (18, M, 1), local: (32, 1, 1)
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void df2_qk_norm_rope_kv_p(
+    __global const float *q_part, __global const float *k_part, __global const float *v_part,
+    __global const half *q_norm_w, __global const half *k_norm_w,
+    __global float *q_out, __global half *k_dst, __global half *v_dst,
+    __global const int *pos_ptr, int pos_add, int mode, int ring_mask,
+    int M, int P_q, int P_kv)
+{
+  uint lane = get_local_id(0);
+  uint grp  = get_group_id(0);
+  uint m    = get_group_id(1);
+  if ((int)m >= M) return;
+  int base_p  = (pos_ptr != 0) ? ((mode == 0) ? pos_ptr[1] : pos_ptr[0]) : 0;
+  int seq_pos = base_p + pos_add + (int)m;
+
+  int is_q = (mode == 1 && grp < 16u);
+  uint h   = is_q ? grp : ((mode == 1) ? (grp - 16u) : grp);
+  float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+  if (is_q) {
+    size_t st = (size_t)M * H_DIM;
+    size_t bo = ((size_t)m * 16ul + h) * 128ul;
+    for (int p = 0; p < P_q; ++p) {
+      __global const float *sp = q_part + (size_t)p * st + bo;
+      v0 += sp[lane]; v1 += sp[32u + lane]; v2 += sp[64u + lane]; v3 += sp[96u + lane];
+    }
+  } else {
+    size_t st = (size_t)M * 256ul;
+    size_t bo = ((size_t)m * 2ul + h) * 128ul;
+    for (int p = 0; p < P_kv; ++p) {
+      __global const float *sp = k_part + (size_t)p * st + bo;
+      v0 += sp[lane]; v1 += sp[32u + lane]; v2 += sp[64u + lane]; v3 += sp[96u + lane];
+    }
+  }
+  __global const half *nw = is_q ? q_norm_w : k_norm_w;
+  float rstd = rsqrt(sg32_sum(v0*v0 + v1*v1 + v2*v2 + v3*v3) * (1.0f / 128.0f) + 1e-6f);
+  v0 *= rstd * (float)nw[lane];
+  v1 *= rstd * (float)nw[32u + lane];
+  v2 *= rstd * (float)nw[64u + lane];
+  v3 *= rstd * (float)nw[96u + lane];
+
+  float inv_a = pow(10000000.0f, -((float)(2u * lane) / 128.0f));
+  float inv_b = pow(10000000.0f, -((float)(2u * (32u + lane)) / 128.0f));
+  float ang_a = (float)seq_pos * inv_a;
+  float ang_b = (float)seq_pos * inv_b;
+  float ca = cos(ang_a), sa = sin(ang_a);
+  float cb = cos(ang_b), sb = sin(ang_b);
+  float r0 = v0 * ca - v2 * sa, r2 = v2 * ca + v0 * sa;
+  float r1 = v1 * cb - v3 * sb, r3 = v3 * cb + v1 * sb;
+
+  if (is_q) {
+    __global float *qd = q_out + ((size_t)m * 16ul + h) * 128ul;
+    qd[lane] = r0; qd[32u + lane] = r1; qd[64u + lane] = r2; qd[96u + lane] = r3;
+  } else {
+    size_t slot = (mode == 0) ? (size_t)(seq_pos & ring_mask) : (size_t)m;
+    size_t off  = (slot * 2ul + (size_t)h) * 128ul;
+    __global half *kd = k_dst + off;
+    __global half *vd = v_dst + off;
+    kd[lane] = (half)r0; kd[32u + lane] = (half)r1; kd[64u + lane] = (half)r2; kd[96u + lane] = (half)r3;
+    float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
+    size_t st = (size_t)M * 256ul;
+    size_t bo = ((size_t)m * 2ul + h) * 128ul;
+    for (int p = 0; p < P_kv; ++p) {
+      __global const float *vp = v_part + (size_t)p * st + bo;
+      u0 += vp[lane]; u1 += vp[32u + lane]; u2 += vp[64u + lane]; u3 += vp[96u + lane];
+    }
+    vd[lane] = (half)u0; vd[32u + lane] = (half)u1; vd[64u + lane] = (half)u2; vd[96u + lane] = (half)u3;
+  }
+}
+
+// 17b. Climb 22A: Zero-Math 3-Row GDN Conv State Advance (Solo M=1..8)!
+//      Replaces gdn_conv_replay_batch: ZERO conv1d reads, ZERO SiLU/exp, ZERO 45 MiB tmp_qkv_out writes!
+//      Grid: (GDN_QKV / 32, 1, 1), local: (32, 1, 1)
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void gdn_conv_advance_batch(
+    __global float *conv_state, __global const float *rep_qkv, int n_keep)
+{
+  uint c = get_global_id(0);
+  if (c >= GDN_QKV || n_keep <= 0) return;
+  if (n_keep >= 3) {
+    conv_state[0u * GDN_QKV + c] = rep_qkv[(size_t)(n_keep - 3) * GDN_QKV + c];
+    conv_state[1u * GDN_QKV + c] = rep_qkv[(size_t)(n_keep - 2) * GDN_QKV + c];
+    conv_state[2u * GDN_QKV + c] = rep_qkv[(size_t)(n_keep - 1) * GDN_QKV + c];
+  } else if (n_keep == 2) {
+    float s2 = conv_state[2u * GDN_QKV + c];
+    conv_state[0u * GDN_QKV + c] = s2;
+    conv_state[1u * GDN_QKV + c] = rep_qkv[0u * GDN_QKV + c];
+    conv_state[2u * GDN_QKV + c] = rep_qkv[1u * GDN_QKV + c];
+  } else {
+    float s1 = conv_state[1u * GDN_QKV + c];
+    float s2 = conv_state[2u * GDN_QKV + c];
+    conv_state[0u * GDN_QKV + c] = s1;
+    conv_state[1u * GDN_QKV + c] = s2;
+    conv_state[2u * GDN_QKV + c] = rep_qkv[0u * GDN_QKV + c];
+  }
+}
+
+// 17c. Climb 22A: Zero-Math 3-Row Multi-Slot GDN Conv State Advance (C=1..8)!
+//      Grid: (GDN_QKV / 32, C, 1), local: (32, 1, 1)
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void gdn_conv_advance_mblk(
+    __global float *conv_pool, __global const float *rep_qkv,
+    __global const int *slot_arr, __global const int *nacc_arr, int B)
+{
+  uint c  = get_global_id(0);
+  uint ci = get_group_id(1);
+  if (c >= GDN_QKV) return;
+  int na = nacc_arr[ci];
+  if (na <= 0) return;
+  int sl = slot_arr[ci];
+  __global float *cs = conv_pool + (size_t)sl * (3ul * GDN_QKV);
+  __global const float *rq = rep_qkv + (size_t)((int)ci * B) * GDN_QKV;
+  if (na >= 3) {
+    cs[0u * GDN_QKV + c] = rq[(size_t)(na - 3) * GDN_QKV + c];
+    cs[1u * GDN_QKV + c] = rq[(size_t)(na - 2) * GDN_QKV + c];
+    cs[2u * GDN_QKV + c] = rq[(size_t)(na - 1) * GDN_QKV + c];
+  } else if (na == 2) {
+    float s2 = cs[2u * GDN_QKV + c];
+    cs[0u * GDN_QKV + c] = s2;
+    cs[1u * GDN_QKV + c] = rq[0u * GDN_QKV + c];
+    cs[2u * GDN_QKV + c] = rq[1u * GDN_QKV + c];
+  } else {
+    float s1 = cs[1u * GDN_QKV + c];
+    float s2 = cs[2u * GDN_QKV + c];
+    cs[0u * GDN_QKV + c] = s1;
+    cs[1u * GDN_QKV + c] = s2;
+    cs[2u * GDN_QKV + c] = rq[0u * GDN_QKV + c];
+  }
+}
+
+// ============================================================================
+// 18. Climb 23: High-Occupancy DFlash2 FAST_AM + Fused Split-K Kernels!
+//     Replaces 33 serial (1, M, 1) bottlenecks with (8..40, M, 1) full-GPU WGs!
+// ============================================================================
+
+// 18a. High-Occupancy Per-256-Block Amax for Arbitrary K_dim (e.g. K=10240 -> 40*M WGs!)
+//      Grid: (K_dim / 256, M, 1), local: (32, 1, 1) -> pairs with quant_f16_to_i8_from_am!
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void quant_f16_am_blk(
+    __global const half *x_f16, __global float *head_am, int K_dim, int n_am)
+{
+  uint lane = get_local_id(0);
+  uint blk  = get_group_id(0);
+  uint m    = get_group_id(1);
+  size_t base = (size_t)m * (size_t)K_dim + (size_t)blk * 256ul;
+  float8 av = fabs(convert_float8(as_half8(intel_sub_group_block_read_us8((const __global ushort *)(x_f16 + base)))));
+  float4 m4 = fmax(av.lo, av.hi);
+  float  am = sg32_max(fmax(fmax(m4.x, m4.y), fmax(m4.z, m4.w)));
+  if (lane == 0u) head_am[(size_t)m * (size_t)n_am + (size_t)blk] = am;
+}
+
+// 18b. High-Occupancy 24*M-WG Fused Split-K Gate/Up Reduce + SwiGLU -> FP16 + Block Amax!
+//      Grid: (FF / 256, M, 1), local: (32, 1, 1) -> pairs with quant_f16_to_i8_from_am(FF, FF/256)!
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void df2_swiglu_f16_am_p(
+    __global const float *gate_part, __global const float *up_part,
+    __global half *out_f16, __global float *head_am, int M, int FF, int P_gu)
+{
+  uint lane = get_local_id(0);
+  uint blk  = get_group_id(0);
+  uint m    = get_group_id(1);
+  if ((int)m >= M) return;
+  size_t st   = (size_t)M * (size_t)FF;
+  size_t base = (size_t)m * (size_t)FF + (size_t)blk * 256ul;
+  float8 g = (float8)(0.0f), u = (float8)(0.0f);
+  for (int p = 0; p < P_gu; ++p) {
+    size_t po = (size_t)p * st + base;
+    g += as_float8(intel_sub_group_block_read8((const __global uint *)(gate_part + po)));
+    u += as_float8(intel_sub_group_block_read8((const __global uint *)(up_part + po)));
+  }
+  float8 sg = clamp((g / ((float8)(1.0f) + native_exp(-g))) * u, (float8)(-65504.0f), (float8)(65504.0f));
+  intel_sub_group_block_write_us8((__global ushort *)(out_f16 + base), as_ushort8(convert_half8(sg)));
+  float8 av = fabs(sg);
+  float4 m4 = fmax(av.lo, av.hi);
+  float  am = sg32_max(fmax(fmax(m4.x, m4.y), fmax(m4.z, m4.w)));
+  if (lane == 0u) head_am[(size_t)m * ((size_t)FF >> 8) + (size_t)blk] = am;
+}
+
+// 18c. High-Occupancy 16*M-WG DFlash2 SWA Split-KV Combine -> FP16 + Head Amax!
+//      Grid: (16, M, 1), local: (32, 1, 1) -> pairs with quant_f16_to_i8_from_am(H_DIM, 16)!
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void df2_swac_f16_am(
+    __global const float *part_o, __global const float *part_ml,
+    __global half *o_f16, __global float *head_am, int P_kv)
+{
+  uint lane = get_local_id(0);
+  uint qh   = get_group_id(0);
+  uint l    = get_group_id(1);
+  float m_max = -1e30f;
+  for (int p = 0; p < P_kv; ++p) {
+    size_t idx = (((size_t)p * 64ul + (size_t)l) * 16ul + (size_t)qh) * 2ul;
+    if (part_ml[idx + 1ul] > 0.0f) m_max = fmax(m_max, part_ml[idx]);
+  }
+  float4 acc = (float4)(0.0f);
+  float l_tot = 0.0f;
+  for (int p = 0; p < P_kv; ++p) {
+    size_t idx = (((size_t)p * 64ul + (size_t)l) * 16ul + (size_t)qh) * 2ul;
+    float lp = part_ml[idx + 1ul];
+    if (lp > 0.0f) {
+      float w = native_exp2(part_ml[idx] - m_max);
+      l_tot += w * lp;
+      acc = fma((float4)(w), vload4(lane, part_o + (((size_t)p * 64ul + (size_t)l) * 16ul + (size_t)qh) * 128ul), acc);
+    }
+  }
+  float4 y = acc * (1.0f / fmax(l_tot, 1e-20f));
+  vstore4(convert_half4(y), lane, o_f16 + (size_t)l * H_DIM + (size_t)qh * 128ul);
+  float4 av = fabs(y);
+  float  am = sg32_max(fmax(fmax(av.x, av.y), fmax(av.z, av.w)));
+  if (lane == 0u) head_am[(size_t)l * 16ul + (size_t)qh] = am;
+}
+
+// 18d. High-Occupancy 8*M-WG Fused Split-K Coef Reduce (in-register shuffle!) + Side-0 Conv -> FP16 + Block Amax!
+//      Kills k_df2_red + 8x higher occupancy + ZERO cross-lane memory hazard!
+//      Grid: (8, M, 1), local: (32, 1, 1) -> pairs with quant_f16_to_i8_from_am(H_DIM, 8)!
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void df2_conv_prep_f16_am_p(
+    __global const half *x_in, __global const float *coef_part, __global float *coef_out,
+    __global const half *base_k, __global half *y_f16, __global float *head_am,
+    int M, int P_coef, int block_size)
+{
+  uint lane = get_local_id(0);
+  uint blk  = get_group_id(0);
+  uint m    = get_group_id(1);
+  if ((int)m >= M) return;
+  uint g_abs     = blk * 16u + (lane & 15u);
+  uint side0_off = (lane < 16u) ? g_abs : (128u + g_abs);
+  uint side1_off = (lane < 16u) ? (256u + g_abs) : (384u + g_abs);
+  size_t c_st    = (size_t)M * 512ul;
+  size_t cbase   = (size_t)m * 512ul;
+  float v_s0 = 0.0f, v_s1 = 0.0f;
+  for (int p = 0; p < P_coef; ++p) {
+    size_t po = (size_t)p * c_st + cbase;
+    v_s0 += coef_part[po + side0_off];
+    v_s1 += coef_part[po + side1_off];
+  }
+  coef_out[cbase + side1_off] = v_s1;
+  uint hs  = lane >> 4;
+  uint ch  = blk * 256u;
+  uint pos = m % (uint)block_size;
+  float8 c0 = (float8)(
+    intel_sub_group_shuffle(v_s0, hs + 0u),  intel_sub_group_shuffle(v_s0, hs + 2u),
+    intel_sub_group_shuffle(v_s0, hs + 4u),  intel_sub_group_shuffle(v_s0, hs + 6u),
+    intel_sub_group_shuffle(v_s0, hs + 8u),  intel_sub_group_shuffle(v_s0, hs + 10u),
+    intel_sub_group_shuffle(v_s0, hs + 12u), intel_sub_group_shuffle(v_s0, hs + 14u));
+  float8 w0  = convert_float8(as_half8(intel_sub_group_block_read_us8((const __global ushort *)(base_k + ch)))) + c0;
+  float8 out = w0 * convert_float8(as_half8(intel_sub_group_block_read_us8((const __global ushort *)(x_in + (size_t)m * H_DIM + ch))));
+  if (pos > 0u) {
+    float8 c1 = (float8)(
+      intel_sub_group_shuffle(v_s0, 16u + hs + 0u),  intel_sub_group_shuffle(v_s0, 16u + hs + 2u),
+      intel_sub_group_shuffle(v_s0, 16u + hs + 4u),  intel_sub_group_shuffle(v_s0, 16u + hs + 6u),
+      intel_sub_group_shuffle(v_s0, 16u + hs + 8u),  intel_sub_group_shuffle(v_s0, 16u + hs + 10u),
+      intel_sub_group_shuffle(v_s0, 16u + hs + 12u), intel_sub_group_shuffle(v_s0, 16u + hs + 14u));
+    float8 w1 = convert_float8(as_half8(intel_sub_group_block_read_us8((const __global ushort *)(base_k + H_DIM + ch)))) + c1;
+    out = fma(w1, convert_float8(as_half8(intel_sub_group_block_read_us8((const __global ushort *)(x_in + (size_t)(m - 1u) * H_DIM + ch)))), out);
+  }
+  out = clamp(out, (float8)(-65504.0f), (float8)(65504.0f));
+  intel_sub_group_block_write_us8((__global ushort *)(y_f16 + (size_t)m * H_DIM + ch), as_ushort8(convert_half8(out)));
+  float8 av = fabs(out);
+  float4 m4 = fmax(av.lo, av.hi);
+  float  am = sg32_max(fmax(fmax(m4.x, m4.y), fmax(m4.z, m4.w)));
+  if (lane == 0u) head_am[(size_t)m * 8ul + (size_t)blk] = am;
+}
+
+// 18e. High-Occupancy 8*M-WG Fused Split-K Reduce + Side-1 Conv + ResAdd + Block(ss, am) -> Pass 1!
+//      Kills k_df2_red + 8x higher occupancy + ZERO d_df2_q write/read round-trip!
+//      Grid: (8, M, 1), local: (32, 1, 1) -> pairs with df2_rmsnorm_from_ss_am_i8!
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void df2_conv_res_ss_am_p(
+    __global const float *x_part, __global const float *coef, __global const half *base_k,
+    __global float *res_io, __global const half *norm_w, __global float *head_ss_am,
+    int M, int P_x, int block_size)
+{
+  uint lane  = get_local_id(0);
+  uint blk   = get_group_id(0);
+  uint m     = get_group_id(1);
+  if ((int)m >= M) return;
+  uint pos   = m % (uint)block_size;
+  uint ch    = blk * 256u;
+  uint g0    = blk * 16u + (lane >> 4);
+  size_t cbase = (size_t)m * 512ul + 256ul;
+  size_t bbase = 2ul * H_DIM;
+  size_t x_st  = (size_t)M * H_DIM;
+  float8 c0 = (float8)(
+    coef[cbase + g0 + 0u],  coef[cbase + g0 + 2u],  coef[cbase + g0 + 4u],  coef[cbase + g0 + 6u],
+    coef[cbase + g0 + 8u],  coef[cbase + g0 + 10u], coef[cbase + g0 + 12u], coef[cbase + g0 + 14u]);
+  float8 w0  = convert_float8(as_half8(intel_sub_group_block_read_us8((const __global ushort *)(base_k + bbase + ch)))) + c0;
+  float8 vx0 = (float8)(0.0f);
+  for (int p = 0; p < P_x; ++p)
+    vx0 += as_float8(intel_sub_group_block_read8((const __global uint *)(x_part + (size_t)p * x_st + (size_t)m * H_DIM + ch)));
+  float8 out = w0 * vx0;
+  if (pos > 0u) {
+    float8 c1 = (float8)(
+      coef[cbase + 128ul + g0 + 0u],  coef[cbase + 128ul + g0 + 2u],
+      coef[cbase + 128ul + g0 + 4u],  coef[cbase + 128ul + g0 + 6u],
+      coef[cbase + 128ul + g0 + 8u],  coef[cbase + 128ul + g0 + 10u],
+      coef[cbase + 128ul + g0 + 12u], coef[cbase + 128ul + g0 + 14u]);
+    float8 w1  = convert_float8(as_half8(intel_sub_group_block_read_us8((const __global ushort *)(base_k + bbase + H_DIM + ch)))) + c1;
+    float8 vx1 = (float8)(0.0f);
+    for (int p = 0; p < P_x; ++p)
+      vx1 += as_float8(intel_sub_group_block_read8((const __global uint *)(x_part + (size_t)p * x_st + (size_t)(m - 1u) * H_DIM + ch)));
+    out = fma(w1, vx1, out);
+  }
+  __global float *rp = res_io + (size_t)m * H_DIM + ch;
+  out += as_float8(intel_sub_group_block_read8((const __global uint *)rp));
+  intel_sub_group_block_write8((__global uint *)rp, as_uint8(out));
+  float8 nw = convert_float8(as_half8(intel_sub_group_block_read_us8((const __global ushort *)(norm_w + ch))));
+  float  ss = sg32_sum(dot(out.lo, out.lo) + dot(out.hi, out.hi));
+  float8 vw = fabs(out * nw);
+  float4 m4 = fmax(vw.lo, vw.hi);
+  float  am = sg32_max(fmax(fmax(m4.x, m4.y), fmax(m4.z, m4.w)));
+  if (lane == 0u) {
+    head_ss_am[(size_t)m * 16ul + (size_t)blk]       = ss;
+    head_ss_am[(size_t)m * 16ul + 8ul + (size_t)blk] = am;
+  }
+}
+
+// 18f. High-Occupancy 8*M-WG Fused Split-K Reduce (or FP16/FP32 Copy) + Block(ss, am) -> Pass 1!
+//      Handles df2.fc (P_x>=1, x_is_f32=1) AND L0 in_ln (P_x=1, x_is_f32=0)!
+//      Grid: (8, M, 1), local: (32, 1, 1) -> pairs with df2_rmsnorm_from_ss_am_i8!
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void df2_rmsnorm_ss_am_p(
+    __global const uchar *x_in, __global float *res_out, __global const half *norm_w,
+    __global float *head_ss_am, int M, int P_x, int x_is_f32)
+{
+  uint lane = get_local_id(0);
+  uint blk  = get_group_id(0);
+  uint m    = get_group_id(1);
+  if ((int)m >= M) return;
+  uint ch   = blk * 256u;
+  float8 v  = (float8)(0.0f);
+  if (x_is_f32) {
+    __global const float *xf = (__global const float *)x_in;
+    size_t st = (size_t)M * H_DIM;
+    for (int p = 0; p < P_x; ++p)
+      v += as_float8(intel_sub_group_block_read8((const __global uint *)(xf + (size_t)p * st + (size_t)m * H_DIM + ch)));
+  } else {
+    __global const half *xh = (__global const half *)x_in;
+    v = convert_float8(as_half8(intel_sub_group_block_read_us8((const __global ushort *)(xh + (size_t)m * H_DIM + ch))));
+  }
+  intel_sub_group_block_write8((__global uint *)(res_out + (size_t)m * H_DIM + ch), as_uint8(v));
+  float8 nw = convert_float8(as_half8(intel_sub_group_block_read_us8((const __global ushort *)(norm_w + ch))));
+  float  ss = sg32_sum(dot(v.lo, v.lo) + dot(v.hi, v.hi));
+  float8 vw = fabs(v * nw);
+  float4 m4 = fmax(vw.lo, vw.hi);
+  float  am = sg32_max(fmax(fmax(m4.x, m4.y), fmax(m4.z, m4.w)));
+  if (lane == 0u) {
+    head_ss_am[(size_t)m * 16ul + (size_t)blk]       = ss;
+    head_ss_am[(size_t)m * 16ul + 8ul + (size_t)blk] = am;
+  }
+}
+
+// 18g. High-Occupancy 8*M-WG RMSNorm + INT8 Quant from Pre-Computed Block (ss[8], am[8]) -> Pass 2!
+//      100% bit-exact to df2_conv_res_rmsnorm_i8 / df2_rmsnorm_f16_i8!
+//      Grid: (8, M, 1), local: (32, 1, 1)
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void df2_rmsnorm_from_ss_am_i8(
+    __global const float *res_in, __global const half *norm_w, __global const float *head_ss_am,
+    __global half *y_f16, __global char *y_i8, __global float *y_xsc)
+{
+  uint lane = get_local_id(0);
+  uint blk  = get_group_id(0);
+  uint m    = get_group_id(1);
+  float ss_i = (lane < 8u) ? head_ss_am[(size_t)m * 16ul + lane]       : 0.0f;
+  float am_i = (lane < 8u) ? head_ss_am[(size_t)m * 16ul + 8ul + lane] : 0.0f;
+  float rstd = rsqrt(sg32_sum(ss_i) * (1.0f / 2048.0f) + 1e-6f);
+  float amax = sg32_max(am_i) * rstd;
+  float sc   = (amax > 1e-12f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+  float isc  = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+  if (blk == 0u && lane == 0u) y_xsc[m] = sc;
+  uint ch   = blk * 256u;
+  float8 v  = as_float8(intel_sub_group_block_read8((const __global uint *)(res_in + (size_t)m * H_DIM + ch)));
+  float8 nw = convert_float8(as_half8(intel_sub_group_block_read_us8((const __global ushort *)(norm_w + ch))));
+  float8 y  = v * rstd * nw;
+  if (y_f16 != 0)
+    intel_sub_group_block_write_us8((__global ushort *)(y_f16 + (size_t)m * H_DIM + ch), as_ushort8(convert_half8(y)));
+  uchar8 q = as_uchar8(convert_char8(clamp(convert_int8_rte(y * isc), (int8)(-127), (int8)(127))));
+  intel_sub_group_block_write_uc8((__global uchar *)(y_i8 + (size_t)m * H_DIM + ch), q);
 }
