@@ -154,6 +154,11 @@ CL_KERNELS = [
     "df2_qk_norm_rope_kv_p", "gdn_conv_advance_batch", "gdn_conv_advance_mblk",
     "quant_f16_am_blk", "df2_swiglu_f16_am_p", "df2_swac_f16_am", "df2_conv_prep_f16_am_p",
     "df2_conv_res_ss_am_p", "df2_rmsnorm_ss_am_p", "df2_rmsnorm_from_ss_am_i8",
+    "pack_i8_vnni512",
+    "gr_up_split4_red_f16_i8", "gr_up_split4_red_f16_am",
+    "gr_up_split4_red_f16_am16", "quant_f16_to_i8_from_am128",
+    "gdn_conv_silu_prenorm_mblk_par", "gdn_conv_silu_prenorm_batch_par",
+    "topk32_stage2_fast",
 ]
 
 ESIMD_KERNELS = [
@@ -195,7 +200,12 @@ ESIMD_KERNELS = [
     "EsimdGrUpMix2D16x16Batched", "EsimdGrUpMixQ8G128_16x16Batched",
     "EsimdQ4G32Gemm8x32F16", "EsimdQ4G32Gemm16x32F16", "EsimdQ4G32Gemm32x32F16",
     "EsimdInt82DGemm32x32",
+    "EsimdInt82DGemm8x16L2C", "EsimdInt82DGemm16x16L2C", "EsimdInt82DGemm32x16L2C",
+    "EsimdInt82DGemm16x32L2C", "EsimdInt82DGemm32x32L2C",
     "EsimdQ4G128Gemm8x32F16", "EsimdQ4G128Gemm16x32F16", "EsimdQ4G128Gemm32x32F16",
+    "EsimdGrUpMixInt82D8x16Split4", "EsimdGrUpMixInt82D16x16Split4", "EsimdGrUpMixInt82D32x16Split4",
+    "EsimdMoeHadGuDual", "EsimdMoeSwigluHadd", "EsimdMoeCombineApply", "EsimdDpasK5LmTopk8", "EsimdLmRedTopk32",
+    "EsimdRouterPackCnt", "EsimdRouterPackGroups",
 ]
 
 def main():

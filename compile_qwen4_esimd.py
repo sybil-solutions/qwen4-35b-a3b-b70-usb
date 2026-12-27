@@ -131,16 +131,31 @@ KERNELS = [
     "EsimdQ4G32Gemm16x32F16",
     "EsimdQ4G32Gemm32x32F16",
     "EsimdInt82DGemm32x32",
+    "EsimdInt82DGemm8x16L2C",
+    "EsimdInt82DGemm16x16L2C",
+    "EsimdInt82DGemm32x16L2C",
+    "EsimdInt82DGemm16x32L2C",
+    "EsimdInt82DGemm32x32L2C",
     "EsimdQ4G128Gemm8x32F16",
     "EsimdQ4G128Gemm16x32F16",
     "EsimdQ4G128Gemm32x32F16",
     "EsimdGdnDeltaCommit4Bf16",
     "EsimdGdnDeltaCommitMblk4Bf16",
+    "EsimdGrUpMixInt82D8x16Split4",
+    "EsimdGrUpMixInt82D16x16Split4",
+    "EsimdGrUpMixInt82D32x16Split4",
+    "EsimdMoeHadGuDual",
+    "EsimdMoeSwigluHadd",
+    "EsimdMoeCombineApply",
+    "EsimdDpasK5LmTopk8",
+    "EsimdLmRedTopk32",
+    "EsimdRouterPackCnt",
+    "EsimdRouterPackGroups",
 ]
 
 def main():
     targets = sys.argv[1:] if len(sys.argv) > 1 else KERNELS
-    subprocess.run(["ssh", "-o", "BatchMode=yes", "sero-omarchy", "mkdir -p /tmp/qwen4_build"], check=True)
+    subprocess.run(["ssh", "-o", "BatchMode=yes", "sero-omarchy", "rm -rf /tmp/qwen4_build/bins && mkdir -p /tmp/qwen4_build/bins"], check=True)
     subprocess.run(["scp", "-q", str(SRC_LOCAL), "sero-omarchy:/tmp/qwen4_build/b70_qwen4_esimd.cpp"], check=True)
 
     klist = " ".join(targets)
