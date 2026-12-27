@@ -159,6 +159,9 @@ CL_KERNELS = [
     "gr_up_split4_red_f16_am16", "quant_f16_to_i8_from_am128",
     "gdn_conv_silu_prenorm_mblk_par", "gdn_conv_silu_prenorm_batch_par",
     "topk32_stage2_fast",
+    "gr_red_silu_am8", "quant_f32_to_i8_256",
+    "gr_rmsnorm_i8s_p1", "gr_apply_rmsnorm_i8s_p1", "gr_rmsnorm_i8s_p2",
+    "router_red_topk8_shg_par",
 ]
 
 ESIMD_KERNELS = [

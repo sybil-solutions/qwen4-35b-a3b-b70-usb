@@ -3,9 +3,9 @@
 Bare-metal C++17 + Xe2 ESIMD/OpenCL inference engine for **`turboderp/Qwen4-35B-A3B-exl3` (`4.17bpw_h5_ng8`, SHA `daa9b5fc34816312ed38e4e3602c59fc47a597d7`)** running on a **single Intel Arc Pro B70 32 GB** attached to a **16 GB Mac mini M4** over a tinygrad Chestnut ASM2464 USB4 dock — with **ALL FIVE mandatory capabilities ON, ALL SEVEN speed targets crushed simultaneously EVEN ON A COLD ENGRAM CACHE on one zero-env-var default config, and 0.00 MiB swap growth**:
 
 1. **100% of core 4-bit weights + all 10,240 trunk routed experts resident in single B70 VRAM** (`18.49 GiB` weights — zero expert offloading, zero mid-layer USB round-trips).
-2. **Mac mini M4 Engram (`ngram_embedding.safetensors`, 19.37 GiB, 128 shards, K=8 `mul1`)** with a `4096 MiB` 4-way set-associative RAM row cache (`31.58M` rows, lock-free 10-core parallel RAM lookup + direct decode = `0.07–0.08 ms/rnd` solo, `19.2 ms` across all 671 C8 slot-rounds) + QD=32 `F_NOCACHE=1` parallel NVMe `pread` + async GCD prefetch (`0.00 MiB` swap even at 135K–885K+ tokens).
+2. **Mac mini M4 Engram (`ngram_embedding.safetensors`, 19.37 GiB, 128 shards, K=8 `mul1`)** with a `4096 MiB` 4-way set-associative RAM row cache (`31.58M` rows, lock-free 10-core parallel RAM lookup + direct decode = `0.07–0.08 ms/rnd` solo, `19.3 ms` across all 671 C8 slot-rounds) + QD=32 `F_NOCACHE=1` parallel NVMe `pread` + async GCD prefetch (`0.00 MiB` swap even at 135K–885K+ tokens).
 3. **Speculative decoding ON (`RadixArk/Qwen4-35B-A3B-Dflash2`)**: 5-layer dense SWA-2048 parallel block-diffusion drafter (`K=7` solo + Multi-Slot Batched DFlash2 for `C=1..8` concurrent requests, `B_C2=8, B_C4=6, B_C8=4`, hardware 2D-LSC INT8 XMX + 2,048-thread 2-deep `VNNI-Q4_G128` draft-only LM-head with exact K=5 verification).
-4. **Vision ON (`model.visual.*`)**: 27-layer ViT compiled natively on Apple M4 Metal GPU via `mlx.core` (`210 ms` TTFT, zero B70 VRAM tax) + exact 3D Interleaved MRoPE `[11, 11, 10]` and decode `rope_delta` on B70.
+4. **Vision ON (`model.visual.*`)**: 27-layer ViT compiled natively on Apple M4 Metal GPU via `mlx.core` (`208 ms` TTFT, zero B70 VRAM tax) + exact 3D Interleaved MRoPE `[11, 11, 10]` and decode `rope_delta` on B70.
 5. **Maxed-out 8-bit (`Q8_0`) KV cache**: full **`1,048,576`-token (1M)** window (`11.25 GiB` KV + FP16 QSA Block-4 sparse indexer `k_pool`) resident at **`30.72 / 31.75 GiB`** B70 VRAM (`1.03 GiB` free!).
 
 ## Hardware & Architecture
@@ -13,27 +13,27 @@ Bare-metal C++17 + Xe2 ESIMD/OpenCL inference engine for **`turboderp/Qwen4-35B-
 - **Host:** Mac mini M4 (16 GB unified RAM, macOS 26, Apple Fabric NVMe)
 - **GPU Dock:** tinygrad Chestnut ASM2464 USB4 dock + single **Intel Arc Pro B70 32 GB** (Xe2 BMG-G31, 32 DSS / 256 XVEs)
 - **Driver-free bare-metal USB4 runtime:** `b70_native.c` talks directly to the B70 over `libusb-1.0` (`dlopen` at runtime; single shared 8 MiB ISA arena, L3-coherent BCS0 blitter, pre-recorded CCS0 40-layer mega-batches) — no Linux/Xe driver required on macOS.
-- **292 zero-spill Intel Xe2 kernels** (`152` OpenCL + `140` ESIMD XMX DPAS, every kernel strictly `grf=128, spill=0, scratch=0, slm=0, priv=0`):
-  - Compact `16.9 KB` (`<< 64 KB` L1 I-cache) `ST_ONLY` `NT=2` MoE K=4 DPAS (`EsimdMoeK4GuMB8`/`DownMB8` running at `419 GB/s` = `92%` of theoretical 456 GB/s GDDR6 peak!) with adaptive `RC=1, 2, 4, 8`, 128B contiguous `block_store<float, 32>`, 16-bit `decode_mul1_h_u16`, `EsimdMoeHadGuDual`, 32-WG ESIMD `EsimdRouterPackCnt`/`Groups` (`pack_mask+cbit+fbl`), and **0-ULP bit-exact `fwht128_blk4`** unlocking 512B hardware coalesced `block_read4`/`block_write4`/`block_read_us4` across all 80 MoE glue dispatches (`moe_k4_swiglu_hadd_grp` + `moe_k4_combine_apply_grp_batch`).
-  - Split-4 2D-LSC `INT8×INT8` Hyper-Connections (`EsimdGrUpMixInt82D{8,16,32}x16Split4` + `gr_up_split4_red_f16_am16` + 1-pass `quant_f16_to_i8_from_am128`) + software-pipelined (`bw_cur`/`bw_nxt`) full-512B `8×16` 2D-LSC dense W8A8 (`EsimdInt82DGemm32x32` / `16x32`, adaptive `plx=8`, `L2=cached` for DFlash2, `st.uc` for trunk).
+- **298 zero-spill Intel Xe2 kernels** (`158` OpenCL + `140` ESIMD XMX DPAS, every kernel strictly `grf=128, spill=0, scratch=0, slm=0, priv=0`):
+  - Compact `16.9 KB` (`<< 64 KB` L1 I-cache) `ST_ONLY` `NT=2` MoE K=4 DPAS (`EsimdMoeK4GuMB8`/`DownMB8` with power-of-2 shift dispatch, running at `419 GB/s` = `92%` of theoretical 456 GB/s GDDR6 peak!) with adaptive `RC=1, 2, 4, 8`, 128B contiguous `block_store<float, 32>`, 16-bit `decode_mul1_h_u16`, `EsimdMoeHadGuDual`, 32-WG ESIMD `EsimdRouterPackCnt`/`Groups` (`pack_mask+cbit+fbl`), and **0-ULP bit-exact `fwht128_blk4`** unlocking 512B hardware coalesced `block_read4`/`block_write4`/`block_read_us4` across all 80 MoE glue dispatches (`moe_k4_swiglu_hadd_grp` + `moe_k4_combine_apply_grp_batch`).
+  - Split-4 2D-LSC `INT8×INT8` Hyper-Connections (`EsimdGrUpMixInt82D{8,16,32}x16Split4` with overlapped `aw23`/`wsc`/`nf01` loads + 2-deep `W_inj` prefetch in `EsimdInt82DGemm{8,16,32}x16Inj` + 2-deep software-pipelined `gr_rmsnorm_f16_i8s_*` + `gr_up_split4_red_f16_am16` + 1-pass `quant_f16_to_i8_from_am128`) + software-pipelined (`bw_cur`/`bw_nxt`) full-512B `8×16` 2D-LSC dense W8A8 (`EsimdInt82DGemm32x32` / `16x32`, adaptive `plx=8`, `L2=cached` for DFlash2, `st.uc` for trunk).
   - Exact K=5 verification LM-head (`EsimdDpasK5MB8`/`16`/`32NT2` + `EsimdLmRedTopk32` 512B `st.uc` prefetch + 1-pass zero-priv `topk32_stage2_fast`) + **2,048-thread 2-deep 1,024B-prefetched `VNNI-Q4_G128`** draft-only LM-head with 1-shot 512B `st.uc` scale preload.
   - Zero-copy read-only BF16-stored / FP32-computed ESIMD GDN DeltaNet with **complete `st.uc` L2-bypass across ALL 7 BF16 GDN kernels** (`Mblk4Fast*`, `Prefill4Fast`, `Replay*`, `Commit*` — preventing 480 MiB `S_slots` traffic from evicting DFlash2 weights!), 512B `ca.ca` `q_props`, token-parallel Conv1D (`gdn_conv_silu_prenorm_*_par`), 1,024B `block_read8`/`write8` `gdn_conv_advance_*`, and 3-stage `10+10+10` L2-resident ping-pong GDN replay.
-  - Hardware `dp4a` Split-KV QSA attention + 1,024B block-IO `qsa_split_combine_am` + dynamic full-slice 512-query prefill + 12-bit FP16-radix Top-512 sparse block compaction.
+  - Hardware `dp4a` Split-KV QSA attention + 1,024B block-IO `qsa_norm_rope_kv_q8_*` & `qsa_split_combine_am` + 2-deep `k_ring` prefetch `df2_swa_attn_split*` + 512B block-IO `df2_qk_norm_rope_kv*` + dynamic full-slice 512-query prefill + 12-bit FP16-radix Top-512 sparse block compaction.
 
-## Verified Benchmarks (Climb 48F Unified Default — ZERO Env Vars!)
+## Verified Benchmarks (Climb 51B Unified Default — ZERO Env Vars!)
 
 All measurements on live **Mac mini M4 (16 GB) + single Intel Arc Pro B70 32 GB USB4** running plain `serve_qwen4.py --port 8080 --ngram-cache-mb 4096 --lazy-vision` with **5/5 functional gates passing** (Health, Chat, Reasoning, Tool Calling, Vision `"MEN WALK ON MOON"`), **100.000% 0-ULP bit-exact `AL`**, and **`0.00 MiB` swap growth**:
 
-| Target / Workload | Goal | Climb 48F Unified Default (Warm / Cold) | vs Climb 32B (`f50be67`) | Status |
+| Target / Workload | Goal | Climb 51B Unified Default (Warm / Cold) | vs Climb 32B (`f50be67`) | Status |
 |---|---|---|---|---|
-| **Prefill (8K / 32K / 128K)** | `> 1,000 tok/s` | **3,408.0 / 3,631.5 / 3,291.2 tok/s** (3/3 needles PASS; dec **`137.8 / 292.1 / 144.5`**) | 32K dec **`+44.7`**, 128K **`+18.8`** | **CRUSHED (3.63×)** |
-| **C1 Prose** | `>= 100 tok/s` | **190.52 tok/s** wall (`192.19` eng, `trunk=12.92ms`) · Cold **`166.12`** (`ram=34%`) | **`+37.54 tok/s` (+24.5%)** | **CRUSHED (1.91× · cold 1.66×)** |
-| **C1 Mixed / Code** | `>= 150 tok/s` | **329.47 tok/s** wall (`332.90` eng, `AL=5.12`, `draft=2.24ms`) · Cold **`287.98`** | **`+64.29 tok/s` (+24.2%)** | **CRUSHED (2.20× · cold 1.92×)** |
-| **C1 Math + Thinking** | `>= 200 tok/s` | **275.76 tok/s** wall (`277.00` eng, `AL=4.30`, `trunk=13.08ms`) · Cold **`247.31`** | **`+53.88 tok/s` (+24.3%)** | **CRUSHED (1.38× · cold 1.24×)** |
-| **C2 Mixed (`B=8`)** | `>= 250 tok/s` | **389.96 tok/s** wall (`414.12` eng, `AL=4.26`, `1.31 s`) · Cold **`357.46`** | **`+36.85 tok/s` (+10.4%)** | **CRUSHED (1.56× · cold 1.43×)** |
-| **C4 Mixed (`B=6`)** | `>= 400 tok/s` | **480.25 tok/s** wall (`505.52` eng, `AL=3.46`, `2.13 s`) · Cold **`425.63`** | **`+39.98 tok/s` (+9.1%)** | **CRUSHED (1.20× · cold 1.06×)** |
-| **C8 Mixed (`B=4`)** | `>= 600 tok/s` | **729.79 tok/s** wall (**`771.92` eng**, `AL=3.04`, `2.81 s`, `trunk=2.29 s`, `draft=0.34 s`) · Cold **`618.24`** | **`+52.06w / +58.12e` (+7.7%)** | **CRUSHED (1.22× · cold 1.03×)** |
-| **Vision Gate (`test-1.jpeg`)** | PASS | **210 ms TTFT** — exact `"MEN WALK ON MOON"` + `"ASTRONAUTS LAND ON MOON"` | **0 B70 VRAM tax** | **PASS** |
+| **Prefill (8K / 32K / 128K)** | `> 1,000 tok/s` | **3,438.1 / 3,667.7 / 3,320.8 tok/s** (3/3 needles PASS; dec **`138.7 / 294.9 / 145.2`**) | 32K dec **`+47.6`**, 128K **`+19.4`** | **CRUSHED (3.67×)** |
+| **C1 Prose** | `>= 100 tok/s` | **192.31 tok/s** wall (`194.01` eng, `trunk=12.80ms`) · Cold **`166.93`** (`ram=34%`) | **`+39.33 tok/s` (+25.7%)** | **CRUSHED (1.92× · cold 1.67×)** |
+| **C1 Mixed / Code** | `>= 150 tok/s` | **331.76 tok/s** wall (`335.24` eng, `AL=5.12`, `draft=2.25ms`) · Cold **`290.24`** | **`+66.58 tok/s` (+25.1%)** | **CRUSHED (2.21× · cold 1.93×)** |
+| **C1 Math + Thinking** | `>= 200 tok/s` | **277.81 tok/s** wall (`279.04` eng, `AL=4.30`, `trunk=12.98ms`) · Cold **`248.97`** | **`+55.93 tok/s` (+25.2%)** | **CRUSHED (1.39× · cold 1.24×)** |
+| **C2 Mixed (`B=8`)** | `>= 250 tok/s` | **392.15 tok/s** wall (`416.48` eng, `AL=4.26`, `1.31 s`) · Cold **`361.52`** | **`+39.04 tok/s` (+11.1%)** | **CRUSHED (1.57× · cold 1.45×)** |
+| **C4 Mixed (`B=6`)** | `>= 400 tok/s` | **483.90 tok/s** wall (**`510.06` eng**, `AL=3.46`, `2.12 s`) · Cold **`429.23`** | **`+43.63 tok/s` (+9.9%)** | **CRUSHED (1.21× · cold 1.07×)** |
+| **C8 Mixed (`B=4`)** | `>= 600 tok/s` | **734.81 tok/s** wall (**`777.65` eng**, `AL=3.04`, `2.79 s`, `trunk=2.27 s`, `draft=0.34 s`) · Cold **`622.06`** (`674.80` eng) | **`+57.08w / +63.85e` (+8.4%)** | **CRUSHED (1.22× · cold 1.04×)** |
+| **Vision Gate (`test-1.jpeg`)** | PASS | **208 ms TTFT** — exact `"MEN WALK ON MOON"` + `"ASTRONAUTS LAND ON MOON"` | **0 B70 VRAM tax** | **PASS** |
 | **VRAM · KV · Swap** | 1M Q8_0 · 0M | **30.72 / 31.75 GiB · 1,048,576 tok · 0.00 MiB swap** | `1.03 GiB` free | **PASS** |
 
 ## Quick Start
@@ -48,7 +48,7 @@ huggingface-cli download turboderp/Qwen4-35B-A3B-exl3 \
 huggingface-cli download RadixArk/Qwen4-35B-A3B-Dflash2 \
   --revision cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7 --local-dir data/dflash2
 
-# 3. Compile libqwen4.dylib and pack qwen4_manifest.bin (includes 292 precompiled zero-spill Xe2 ZEBin kernels)
+# 3. Compile libqwen4.dylib and pack qwen4_manifest.bin (includes 298 precompiled zero-spill Xe2 ZEBin kernels)
 ./scripts/build.sh data/model data/dflash2
 
 # 4. Serve OpenAI-compatible API (chat, streaming SSE, <think>, tools, vision, 1M Q8_0 KV, C=1..8 DFlash2)

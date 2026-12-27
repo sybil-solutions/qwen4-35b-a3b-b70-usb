@@ -1328,8 +1328,12 @@ struct NAME { \
     int rem   = id / N_STRIPS; \
     int is_up = rem & 1; \
     int rem2  = rem >> 1; \
-    int pid   = rem2 % P; \
-    int g     = rem2 / P; \
+    int pid, g; \
+    if (P == 1)      { pid = 0;        g = rem2;      } \
+    else if (P == 2) { pid = rem2 & 1; g = rem2 >> 1; } \
+    else if (P == 4) { pid = rem2 & 3; g = rem2 >> 2; } \
+    else if (P == 8) { pid = rem2 & 7; g = rem2 >> 3; } \
+    else             { pid = rem2 % P; g = rem2 / P;  } \
     int ng    = (n_grps_arg > 0) ? n_grps_arg : (int)n_grps_ptr[0]; \
     if (g >= ng) return; \
     int cnt = grp_cnt[g]; \
@@ -1353,8 +1357,12 @@ struct NAME { \
     int id = it.get_global_id(0); \
     int strip = id % N_STRIPS; \
     int rem   = id / N_STRIPS; \
-    int pid   = rem % P; \
-    int g     = rem / P; \
+    int pid, g; \
+    if (P == 1)      { pid = 0;       g = rem;      } \
+    else if (P == 2) { pid = rem & 1; g = rem >> 1; } \
+    else if (P == 4) { pid = rem & 3; g = rem >> 2; } \
+    else if (P == 8) { pid = rem & 7; g = rem >> 3; } \
+    else             { pid = rem % P; g = rem / P;  } \
     int ng    = (n_grps_arg > 0) ? n_grps_arg : (int)n_grps_ptr[0]; \
     if (g >= ng) return; \
     int cnt = grp_cnt[g]; \
@@ -4178,20 +4186,29 @@ struct EsimdInt82DGemm8x16Inj {
       const uint32_t* W32 = reinterpret_cast<const uint32_t*>(W_inj);
       const unsigned k_f16_bytes_m1 = (unsigned)(K_dim * 2 - 1);
       simd<float, RC * 16> acc = 0.0f;
-      for (int k0 = k0_s; k0 < k0_e; k0 += 32) {
-        int kx = k0 >> 1;
-        simd<uint32_t, 128> b0 = exp_esimd::lsc_load_2d<uint32_t, 8, 16, 1, true, false, cache_hint::streaming, cache_hint::uncached>(W32, k_f16_bytes_m1, 3u, k_f16_bytes_m1, kx,     0);
-        simd<uint32_t, 128> b1 = exp_esimd::lsc_load_2d<uint32_t, 8, 16, 1, true, false, cache_hint::streaming, cache_hint::uncached>(W32, k_f16_bytes_m1, 3u, k_f16_bytes_m1, kx + 8, 0);
-        simd<fp16, 256> B0 = b0.template bit_cast_view<fp16>().read();
-        simd<fp16, 256> B1 = b1.template bit_cast_view<fp16>().read();
-        if constexpr (RC == 1) {
-          simd<fp16, 32> A01 = block_load<fp16, 32>(X_f16 + k0, properties{cache_hint_L1<cache_hint::cached>, cache_hint_L2<cache_hint::cached>});
-          acc = xmx::dpas<8, 1, float, float, fp16, fp16>(acc, B0, A01.template select<16, 1>(0).read());
-          acc = xmx::dpas<8, 1, float, float, fp16, fp16>(acc, B1, A01.template select<16, 1>(16).read());
-        } else {
-          simd<fp16, 256> A01 = exp_esimd::lsc_load_2d<fp16, 16, 8, 2, false, false, cache_hint::cached, cache_hint::cached>(X_f16, k_f16_bytes_m1, m_rows_m1, k_f16_bytes_m1, k0, 0);
-          acc = xmx::dpas<8, RC, float, float, fp16, fp16>(acc, B0, A01.template select<RC * 16, 1>(0).read());
-          acc = xmx::dpas<8, RC, float, float, fp16, fp16>(acc, B1, A01.template select<RC * 16, 1>(128).read());
+      if (k0_s < k0_e) {
+        int kx0 = k0_s >> 1;
+        simd<uint32_t, 128> b0 = exp_esimd::lsc_load_2d<uint32_t, 8, 16, 1, true, false, cache_hint::streaming, cache_hint::uncached>(W32, k_f16_bytes_m1, 3u, k_f16_bytes_m1, kx0,     0);
+        simd<uint32_t, 128> b1 = exp_esimd::lsc_load_2d<uint32_t, 8, 16, 1, true, false, cache_hint::streaming, cache_hint::uncached>(W32, k_f16_bytes_m1, 3u, k_f16_bytes_m1, kx0 + 8, 0);
+        for (int k0 = k0_s; k0 < k0_e; k0 += 32) {
+          simd<uint32_t, 128> b0_n, b1_n;
+          if (k0 + 32 < k0_e) {
+            int kxn = (k0 + 32) >> 1;
+            b0_n = exp_esimd::lsc_load_2d<uint32_t, 8, 16, 1, true, false, cache_hint::streaming, cache_hint::uncached>(W32, k_f16_bytes_m1, 3u, k_f16_bytes_m1, kxn,     0);
+            b1_n = exp_esimd::lsc_load_2d<uint32_t, 8, 16, 1, true, false, cache_hint::streaming, cache_hint::uncached>(W32, k_f16_bytes_m1, 3u, k_f16_bytes_m1, kxn + 8, 0);
+          }
+          simd<fp16, 256> B0 = b0.template bit_cast_view<fp16>().read();
+          simd<fp16, 256> B1 = b1.template bit_cast_view<fp16>().read();
+          if constexpr (RC == 1) {
+            simd<fp16, 32> A01 = block_load<fp16, 32>(X_f16 + k0, properties{cache_hint_L1<cache_hint::cached>, cache_hint_L2<cache_hint::cached>});
+            acc = xmx::dpas<8, 1, float, float, fp16, fp16>(acc, B0, A01.template select<16, 1>(0).read());
+            acc = xmx::dpas<8, 1, float, float, fp16, fp16>(acc, B1, A01.template select<16, 1>(16).read());
+          } else {
+            simd<fp16, 256> A01 = exp_esimd::lsc_load_2d<fp16, 16, 8, 2, false, false, cache_hint::cached, cache_hint::cached>(X_f16, k_f16_bytes_m1, m_rows_m1, k_f16_bytes_m1, k0, 0);
+            acc = xmx::dpas<8, RC, float, float, fp16, fp16>(acc, B0, A01.template select<RC * 16, 1>(0).read());
+            acc = xmx::dpas<8, RC, float, float, fp16, fp16>(acc, B1, A01.template select<RC * 16, 1>(128).read());
+          }
+          b0 = b0_n; b1 = b1_n;
         }
       }
       float* Ydst = Y_inj + (size_t)pid * (size_t)M * 4u;
@@ -4304,23 +4321,34 @@ struct EsimdInt82DGemm16x16Inj {
       const uint32_t* W32 = reinterpret_cast<const uint32_t*>(W_inj);
       const unsigned k_f16_bytes_m1 = (unsigned)(K_dim * 2 - 1);
       simd<float, 16 * 16> acc = 0.0f;
-      for (int k0 = k0_s; k0 < k0_e; k0 += 32) {
-        int kx = k0 >> 1;
-        simd<uint32_t, 128> b0 = exp_esimd::lsc_load_2d<uint32_t, 8, 16, 1, true, false, cache_hint::streaming, cache_hint::uncached>(W32, k_f16_bytes_m1, 3u, k_f16_bytes_m1, kx,     0);
-        simd<uint32_t, 128> b1 = exp_esimd::lsc_load_2d<uint32_t, 8, 16, 1, true, false, cache_hint::streaming, cache_hint::uncached>(W32, k_f16_bytes_m1, 3u, k_f16_bytes_m1, kx + 8, 0);
-        simd<fp16, 256> B0 = b0.template bit_cast_view<fp16>().read();
-        simd<fp16, 256> B1 = b1.template bit_cast_view<fp16>().read();
-        {
-          simd<fp16, 256> A01 = exp_esimd::lsc_load_2d<fp16, 16, 8, 2, false, false, cache_hint::cached, cache_hint::cached>(X_f16, k_f16_bytes_m1, m_rows_m1, k_f16_bytes_m1, k0, m0);
-          auto c = acc.template select<128, 1>(0);
-          simd<float, 128> t = xmx::dpas<8, 8, float, float, fp16, fp16>(simd<float, 128>(c), B0, A01.template select<128, 1>(0).read());
-          c = xmx::dpas<8, 8, float, float, fp16, fp16>(t, B1, A01.template select<128, 1>(128).read());
-        }
-        if (mrows > 8) {
-          simd<fp16, 256> A01 = exp_esimd::lsc_load_2d<fp16, 16, 8, 2, false, false, cache_hint::cached, cache_hint::cached>(X_f16, k_f16_bytes_m1, m_rows_m1, k_f16_bytes_m1, k0, m0 + 8);
-          auto c = acc.template select<128, 1>(128);
-          simd<float, 128> t = xmx::dpas<8, 8, float, float, fp16, fp16>(simd<float, 128>(c), B0, A01.template select<128, 1>(0).read());
-          c = xmx::dpas<8, 8, float, float, fp16, fp16>(t, B1, A01.template select<128, 1>(128).read());
+      if (k0_s < k0_e) {
+        int kx0 = k0_s >> 1;
+        simd<uint32_t, 128> b0 = exp_esimd::lsc_load_2d<uint32_t, 8, 16, 1, true, false, cache_hint::streaming, cache_hint::uncached>(W32, k_f16_bytes_m1, 3u, k_f16_bytes_m1, kx0,     0);
+        simd<uint32_t, 128> b1 = exp_esimd::lsc_load_2d<uint32_t, 8, 16, 1, true, false, cache_hint::streaming, cache_hint::uncached>(W32, k_f16_bytes_m1, 3u, k_f16_bytes_m1, kx0 + 8, 0);
+        for (int k0 = k0_s; k0 < k0_e; k0 += 32) {
+          simd<uint32_t, 128> b0_n, b1_n;
+          if (k0 + 32 < k0_e) {
+            int kxn = (k0 + 32) >> 1;
+            b0_n = exp_esimd::lsc_load_2d<uint32_t, 8, 16, 1, true, false, cache_hint::streaming, cache_hint::uncached>(W32, k_f16_bytes_m1, 3u, k_f16_bytes_m1, kxn,     0);
+            b1_n = exp_esimd::lsc_load_2d<uint32_t, 8, 16, 1, true, false, cache_hint::streaming, cache_hint::uncached>(W32, k_f16_bytes_m1, 3u, k_f16_bytes_m1, kxn + 8, 0);
+          }
+          simd<fp16, 256> B0 = b0.template bit_cast_view<fp16>().read();
+          simd<fp16, 256> B1 = b1.template bit_cast_view<fp16>().read();
+          simd<fp16, 256> A0 = exp_esimd::lsc_load_2d<fp16, 16, 8, 2, false, false, cache_hint::cached, cache_hint::cached>(X_f16, k_f16_bytes_m1, m_rows_m1, k_f16_bytes_m1, k0, m0);
+          simd<fp16, 256> A1;
+          if (mrows > 8)
+            A1 = exp_esimd::lsc_load_2d<fp16, 16, 8, 2, false, false, cache_hint::cached, cache_hint::cached>(X_f16, k_f16_bytes_m1, m_rows_m1, k_f16_bytes_m1, k0, m0 + 8);
+          {
+            auto c = acc.template select<128, 1>(0);
+            simd<float, 128> t = xmx::dpas<8, 8, float, float, fp16, fp16>(simd<float, 128>(c), B0, A0.template select<128, 1>(0).read());
+            c = xmx::dpas<8, 8, float, float, fp16, fp16>(t, B1, A0.template select<128, 1>(128).read());
+          }
+          if (mrows > 8) {
+            auto c = acc.template select<128, 1>(128);
+            simd<float, 128> t = xmx::dpas<8, 8, float, float, fp16, fp16>(simd<float, 128>(c), B0, A1.template select<128, 1>(0).read());
+            c = xmx::dpas<8, 8, float, float, fp16, fp16>(t, B1, A1.template select<128, 1>(128).read());
+          }
+          b0 = b0_n; b1 = b1_n;
         }
       }
       float* Ydst = Y_inj + (size_t)pid * (size_t)M * 4u;
@@ -4533,19 +4561,28 @@ struct EsimdInt82DGemm32x16Inj {
       const uint32_t* W32 = reinterpret_cast<const uint32_t*>(W_inj);
       const unsigned k_f16_bytes_m1 = (unsigned)(K_dim * 2 - 1);
       simd<float, 32 * 16> acc = 0.0f;
-      for (int k0 = k0_s; k0 < k0_e; k0 += 32) {
-        int kx = k0 >> 1;
-        simd<uint32_t, 128> b0 = exp_esimd::lsc_load_2d<uint32_t, 8, 16, 1, true, false, cache_hint::streaming, cache_hint::uncached>(W32, k_f16_bytes_m1, 3u, k_f16_bytes_m1, kx,     0);
-        simd<uint32_t, 128> b1 = exp_esimd::lsc_load_2d<uint32_t, 8, 16, 1, true, false, cache_hint::streaming, cache_hint::uncached>(W32, k_f16_bytes_m1, 3u, k_f16_bytes_m1, kx + 8, 0);
-        simd<fp16, 256> B0 = b0.template bit_cast_view<fp16>().read();
-        simd<fp16, 256> B1 = b1.template bit_cast_view<fp16>().read();
-        for (int rb = 0; rb < 4; ++rb) {
-          int rbase = rb * 8;
-          if (rbase >= mrows) break;
-          simd<fp16, 256> A01 = exp_esimd::lsc_load_2d<fp16, 16, 8, 2, false, false, cache_hint::cached, cache_hint::cached>(X_f16, k_f16_bytes_m1, m_rows_m1, k_f16_bytes_m1, k0, m0 + rbase);
-          auto c = acc.template select<128, 1>(rbase * 16);
-          simd<float, 128> t = xmx::dpas<8, 8, float, float, fp16, fp16>(simd<float, 128>(c), B0, A01.template select<128, 1>(0).read());
-          c = xmx::dpas<8, 8, float, float, fp16, fp16>(t, B1, A01.template select<128, 1>(128).read());
+      if (k0_s < k0_e) {
+        int kx0 = k0_s >> 1;
+        simd<uint32_t, 128> b0 = exp_esimd::lsc_load_2d<uint32_t, 8, 16, 1, true, false, cache_hint::streaming, cache_hint::uncached>(W32, k_f16_bytes_m1, 3u, k_f16_bytes_m1, kx0,     0);
+        simd<uint32_t, 128> b1 = exp_esimd::lsc_load_2d<uint32_t, 8, 16, 1, true, false, cache_hint::streaming, cache_hint::uncached>(W32, k_f16_bytes_m1, 3u, k_f16_bytes_m1, kx0 + 8, 0);
+        for (int k0 = k0_s; k0 < k0_e; k0 += 32) {
+          simd<uint32_t, 128> b0_n, b1_n;
+          if (k0 + 32 < k0_e) {
+            int kxn = (k0 + 32) >> 1;
+            b0_n = exp_esimd::lsc_load_2d<uint32_t, 8, 16, 1, true, false, cache_hint::streaming, cache_hint::uncached>(W32, k_f16_bytes_m1, 3u, k_f16_bytes_m1, kxn,     0);
+            b1_n = exp_esimd::lsc_load_2d<uint32_t, 8, 16, 1, true, false, cache_hint::streaming, cache_hint::uncached>(W32, k_f16_bytes_m1, 3u, k_f16_bytes_m1, kxn + 8, 0);
+          }
+          simd<fp16, 256> B0 = b0.template bit_cast_view<fp16>().read();
+          simd<fp16, 256> B1 = b1.template bit_cast_view<fp16>().read();
+          for (int rb = 0; rb < 4; ++rb) {
+            int rbase = rb * 8;
+            if (rbase >= mrows) break;
+            simd<fp16, 256> A01 = exp_esimd::lsc_load_2d<fp16, 16, 8, 2, false, false, cache_hint::cached, cache_hint::cached>(X_f16, k_f16_bytes_m1, m_rows_m1, k_f16_bytes_m1, k0, m0 + rbase);
+            auto c = acc.template select<128, 1>(rbase * 16);
+            simd<float, 128> t = xmx::dpas<8, 8, float, float, fp16, fp16>(simd<float, 128>(c), B0, A01.template select<128, 1>(0).read());
+            c = xmx::dpas<8, 8, float, float, fp16, fp16>(t, B1, A01.template select<128, 1>(128).read());
+          }
+          b0 = b0_n; b1 = b1_n;
         }
       }
       float* Ydst = Y_inj + (size_t)pid * (size_t)M * 4u;
@@ -4972,13 +5009,13 @@ struct EsimdGrUpMixInt82D16x16Split4 {
     dpas_step16(gacc, bw1, X32, m_rows_m1, 3, m0, mrows); bw1 = block_load<uint64_t, 64>(wh64 + 5u * 64u, w_props);
     dpas_step16(gacc, bw0, X32, m_rows_m1, 4, m0, mrows); bw0 = block_load<uint64_t, 64>(wh64 + 6u * 64u, w_props);
     dpas_step16(gacc, bw1, X32, m_rows_m1, 5, m0, mrows); bw1 = block_load<uint64_t, 64>(wh64 + 7u * 64u, w_props);
+    simd<float, 16> wsc = block_load<float, 16>(hc_up_sc + row_w);
+    simd<uint16_t, 256> nf_all = exp_esimd::lsc_load_2d<uint16_t, 16, 16, 1, false, false, cache_hint::cached, cache_hint::cached>(N16, 16383u, m_rows_m1, 16383u, row_w, m0);
     dpas_step16(gacc, bw0, X32, m_rows_m1, 6, m0, mrows);
     dpas_step16(gacc, bw1, X32, m_rows_m1, 7, m0, mrows);
 
     simd<float, 16> xsc = 0.0f;
     for (int m = 0; m < mrows; ++m) xsc[m] = t256_xsc[m0 + m];
-    simd<float, 16> wsc = block_load<float, 16>(hc_up_sc + row_w);
-    simd<uint16_t, 256> nf_all = exp_esimd::lsc_load_2d<uint16_t, 16, 16, 1, false, false, cache_hint::cached, cache_hint::cached>(N16, 16383u, m_rows_m1, 16383u, row_w, m0);
     for (int m = 0; m < mrows; ++m) {
       simd<float, 16> v = convert<float>(gacc.template select<16, 1>(m * 16).read()) * (wsc * float(xsc[m]));
       simd<float, 16> sig = 1.0f / (1.0f + sycl::ext::intel::esimd::exp(-v));
@@ -5015,6 +5052,9 @@ struct EsimdGrUpMixInt82D32x16Split4 {
       const uint32_t* X32, unsigned m_rows_m1, int s, int m0, int mrows) {
     simd<int8_t, 512> B = bw.template bit_cast_view<int8_t>().read();
     simd<uint32_t, 128> aw01 = exp_esimd::lsc_load_2d<uint32_t, 8, 16, 1, false, false, cache_hint::cached, cache_hint::cached>(X32, 255u, m_rows_m1, 255u, s * 8, m0);
+    simd<uint32_t, 128> aw23;
+    if (mrows > 16)
+      aw23 = exp_esimd::lsc_load_2d<uint32_t, 8, 16, 1, false, false, cache_hint::cached, cache_hint::cached>(X32, 255u, m_rows_m1, 255u, s * 8, m0 + 16);
     simd<int8_t, 512> A01 = aw01.template bit_cast_view<int8_t>().read();
     { auto c = gacc.template select<128, 1>(0); c = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(simd<int32_t, 128>(c), B, A01.template select<256, 1>(0).read()); }
     if (mrows > 8) {
@@ -5022,7 +5062,6 @@ struct EsimdGrUpMixInt82D32x16Split4 {
       c = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(simd<int32_t, 128>(c), B, A01.template select<256, 1>(256).read());
     }
     if (mrows > 16) {
-      simd<uint32_t, 128> aw23 = exp_esimd::lsc_load_2d<uint32_t, 8, 16, 1, false, false, cache_hint::cached, cache_hint::cached>(X32, 255u, m_rows_m1, 255u, s * 8, m0 + 16);
       simd<int8_t, 512> A23 = aw23.template bit_cast_view<int8_t>().read();
       { auto c = gacc.template select<128, 1>(256); c = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(simd<int32_t, 128>(c), B, A23.template select<256, 1>(0).read()); }
       if (mrows > 24) {
@@ -5056,15 +5095,15 @@ struct EsimdGrUpMixInt82D32x16Split4 {
     dpas_step32(gacc, bw1, X32, m_rows_m1, 3, m0, mrows); bw1 = block_load<uint64_t, 64>(wh64 + 5u * 64u, w_props);
     dpas_step32(gacc, bw0, X32, m_rows_m1, 4, m0, mrows); bw0 = block_load<uint64_t, 64>(wh64 + 6u * 64u, w_props);
     dpas_step32(gacc, bw1, X32, m_rows_m1, 5, m0, mrows); bw1 = block_load<uint64_t, 64>(wh64 + 7u * 64u, w_props);
+    simd<float, 16> wsc = block_load<float, 16>(hc_up_sc + row_w);
+    simd<uint16_t, 256> nf01 = exp_esimd::lsc_load_2d<uint16_t, 16, 16, 1, false, false, cache_hint::cached, cache_hint::cached>(N16, 16383u, m_rows_m1, 16383u, row_w, m0);
     dpas_step32(gacc, bw0, X32, m_rows_m1, 6, m0, mrows);
     dpas_step32(gacc, bw1, X32, m_rows_m1, 7, m0, mrows);
 
     simd<float, 32> xsc = 0.0f;
     for (int m = 0; m < mrows; ++m) xsc[m] = t256_xsc[m0 + m];
-    simd<float, 16> wsc = block_load<float, 16>(hc_up_sc + row_w);
     {
       int n0 = (mrows < 16) ? mrows : 16;
-      simd<uint16_t, 256> nf01 = exp_esimd::lsc_load_2d<uint16_t, 16, 16, 1, false, false, cache_hint::cached, cache_hint::cached>(N16, 16383u, m_rows_m1, 16383u, row_w, m0);
       for (int m = 0; m < n0; ++m) {
         simd<float, 16> v = convert<float>(gacc.template select<16, 1>(m * 16).read()) * (wsc * float(xsc[m]));
         simd<float, 16> sig = 1.0f / (1.0f + sycl::ext::intel::esimd::exp(-v));
