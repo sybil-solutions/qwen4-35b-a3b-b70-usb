@@ -1149,6 +1149,8 @@ struct Qwen4Engine {
   int override_qsa_pkv32 = 0;     // Climb 50E: Optional QSA p_kv override at M=17..32 (e.g. 16)!
   int override_moe_pgu24 = 0;     // Climb 50E: Optional MoE GU p_gu override at M=17..24 (e.g. 4)!
   int override_df2_pdn24 = 0;     // Climb 50E: Optional DF2 p_dn override at M=17..24 (e.g. 16)!
+  int use_i8_nt1_mask    = 12;    // Climb 52-53: 12=2x-occupancy 3-deep 16x16/32x16 on DFlash2 N>=2048 (0-ULP exact, beats 16x32/32x32 on C1-C8!)
+  int override_df2_plx   = 8;     // Climb 52-53: DFlash2 ESIMD W8A8 WG size=8 (beats 16 across C1/C2/C4/C8, 0-ULP exact!)
   bool hc_i8_ready      = false;  // Internal flag: emit_gr_mix already populated d_normed_q8 + d_normed_xsc for d_x_mixed!
   int  hc_head_am_n     = 128;    // Internal count of precomputed amax blocks in d_head_am (128 for Batched, 8 for Split4)!
   int use_fast_am       = 1;      // Climb 20: High-occupancy 256..1024-WG amax+quant for I8_DENSE=1 (100% bit-exact!)
@@ -2039,6 +2041,8 @@ struct Qwen4Engine {
     if (const char *s = getenv("QW4_QSA_PKV32"))     override_qsa_pkv32 = atoi(s);
     if (const char *s = getenv("QW4_MOE_PGU24"))     override_moe_pgu24 = atoi(s);
     if (const char *s = getenv("QW4_DF2_PDN24"))     override_df2_pdn24 = atoi(s);
+    if (const char *s = getenv("QW4_I8_NT1_MASK"))   use_i8_nt1_mask = atoi(s);
+    if (const char *s = getenv("QW4_DF2_PLX"))       override_df2_plx = atoi(s);
     if (const char *s = getenv("QW4_FAST_AM"))       use_fast_am = atoi(s);
     if (const char *s = getenv("QW4_MOE_PGU32"))     override_moe_pgu32 = atoi(s);
     if (const char *s = getenv("QW4_MOE_GU_NT2"))    override_moe_gu_nt2 = atoi(s);
@@ -2889,12 +2893,15 @@ struct Qwen4Engine {
     uint64_t a[9] = {W.q8, W.sc, d_normed_q8, d_normed_xsc, Y_va,
                      (uint64_t)M, (uint64_t)K_dim, (uint64_t)N_dim, (uint64_t)P};
     uint32_t plx = (override_i8_plx > 0) ? (uint32_t)override_i8_plx : ((M > 64) ? 16u : ((M <= 8 || M == 16 || M >= 28) ? 8u : 4u));
+    const bool force_nt1 = (M <= 64) && (
+        ((use_i8_nt1_mask & 1) && N_dim == 2048) ||
+        (((use_i8_nt1_mask & 2) || use_i8_big_nt1) && N_dim >= 4096));
     if (M <= 8) {
       dispatch_esimd(e_i82d_8, (uint32_t)((N_dim / 16) * P), plx, a, 9, flush_after);
-    } else if (use_i8_32x32 && M > 16 && (N_dim % 32) == 0 && !(use_i8_big_nt1 && N_dim >= 4096 && M <= 64) && (N_dim >= 2048 || M >= 64)) {
+    } else if (use_i8_32x32 && M > 16 && (N_dim % 32) == 0 && !force_nt1 && (N_dim >= 2048 || M >= 64)) {
       uint32_t gx = (uint32_t)((N_dim / 32) * ((M + 31) / 32) * P);
       dispatch_esimd(e_i82d_32x32, gx, plx, a, 9, flush_after);
-    } else if (use_i8_16x32 && M <= 16 && (N_dim % 32) == 0 && !(use_i8_big_nt1 && N_dim >= 4096) && N_dim >= 2048) {
+    } else if (use_i8_16x32 && M <= 16 && (N_dim % 32) == 0 && !force_nt1 && N_dim >= 2048) {
       uint32_t gx = (uint32_t)((N_dim / 32) * ((M + 15) / 16) * P);
       dispatch_esimd(e_i82d_16x32, gx, plx, a, 9, flush_after);
     } else if (M <= 16) {
@@ -4144,7 +4151,7 @@ struct Qwen4Engine {
           emit_sh_down_gemm(sh_mp, false, 0);
           uint64_t ahd[9] = {d_x_mixed, L.exp_pool, d_grp_eid, d_grp_toks, d_grp_cnt, d_xh_gu,
                              d_n_grps, 0ULL, (uint64_t)mb_max};
-          if ((use_esimd_moe_glue & 1) && mb_max == 8)
+          if (((use_esimd_moe_glue & 1) && mb_max == 8) || ((use_esimd_moe_glue & 8) && mb_max == 16))
             dispatch_esimd(e_moe_hadg_dual, (uint32_t)(16 * max_G), 4u, ahd, 9, 1);
           else
             b70_batch_dispatch(b70, k_moe_hadg_dual, H_DIM / 128, (uint32_t)max_G, 1, 32, 1, 1, ahd, 9, 1);
@@ -4173,7 +4180,7 @@ struct Qwen4Engine {
           emit_sh_down_red(0);
           uint64_t ahd[9] = {d_x_mixed, L.exp_pool, d_grp_eid, d_grp_toks, d_grp_cnt, d_xh_gu,
                              d_n_grps, 0ULL, (uint64_t)mb_max};
-          if ((use_esimd_moe_glue & 1) && mb_max == 8)
+          if (((use_esimd_moe_glue & 1) && mb_max == 8) || ((use_esimd_moe_glue & 8) && mb_max == 16))
             dispatch_esimd(e_moe_hadg_dual, (uint32_t)(16 * max_G), 4u, ahd, 9, 1);
           else
             b70_batch_dispatch(b70, k_moe_hadg_dual, H_DIM / 128, (uint32_t)max_G, 1, 32, 1, 1, ahd, 9, 1);
@@ -4463,20 +4470,24 @@ struct Qwen4Engine {
       if (!already_quant) emit_df2_quant_x(X_va, M, K_dim);
       uint64_t a[9] = {W.q8, W.sc, d_normed_q8, d_normed_xsc, Y_va,
                        (uint64_t)M, (uint64_t)K_dim, (uint64_t)N_dim, (uint64_t)P};
+      uint32_t dplx = (override_df2_plx > 0) ? (uint32_t)override_df2_plx : 16u;
+      const bool force_df2_nt1 = (M <= 64) && (
+          ((use_i8_nt1_mask & 4) && N_dim == 2048) ||
+          ((use_i8_nt1_mask & 8) && N_dim >= 4096));
       if (M <= 8) {
-        dispatch_esimd(e_i82d_8_l2c, (uint32_t)((N_dim / 16) * P), 16, a, 9, flush);
-      } else if (use_i8_32x32 && M > 16 && (N_dim % 32) == 0 && (N_dim >= 2048 || M >= 64)) {
+        dispatch_esimd(e_i82d_8_l2c, (uint32_t)((N_dim / 16) * P), dplx, a, 9, flush);
+      } else if (use_i8_32x32 && M > 16 && (N_dim % 32) == 0 && !force_df2_nt1 && (N_dim >= 2048 || M >= 64)) {
         uint32_t gx = (uint32_t)((N_dim / 32) * ((M + 31) / 32) * P);
-        dispatch_esimd(e_i82d_32x32_l2c, gx, 16, a, 9, flush);
-      } else if (use_i8_16x32 && M <= 16 && (N_dim % 32) == 0 && N_dim >= 2048) {
+        dispatch_esimd(e_i82d_32x32_l2c, gx, dplx, a, 9, flush);
+      } else if (use_i8_16x32 && M <= 16 && (N_dim % 32) == 0 && !force_df2_nt1 && N_dim >= 2048) {
         uint32_t gx = (uint32_t)((N_dim / 32) * ((M + 15) / 16) * P);
-        dispatch_esimd(e_i82d_16x32_l2c, gx, 16, a, 9, flush);
+        dispatch_esimd(e_i82d_16x32_l2c, gx, dplx, a, 9, flush);
       } else if (M <= 16) {
         uint32_t gx = (uint32_t)((N_dim / 16) * ((M + 15) / 16) * P);
-        dispatch_esimd(e_i82d_16_l2c, gx, 16, a, 9, flush);
+        dispatch_esimd(e_i82d_16_l2c, gx, dplx, a, 9, flush);
       } else {
         uint32_t gx = (uint32_t)((N_dim / 16) * ((M + 31) / 32) * P);
-        dispatch_esimd(e_i82d_32_l2c, gx, 16, a, 9, flush);
+        dispatch_esimd(e_i82d_32_l2c, gx, dplx, a, 9, flush);
       }
       return;
     }

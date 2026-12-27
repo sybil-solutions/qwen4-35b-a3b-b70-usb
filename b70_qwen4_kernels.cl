@@ -4421,11 +4421,6 @@ __kernel void gr_red_silu_i8_inj(
   uint lane = get_local_id(0);
   uint m    = get_group_id(1);
   if ((int)m >= M) return;
-  float4 sj = (float4)(0.0f);
-  if (Y_inj != 0) {
-    for (uint pi = lane; pi < (uint)P_split; pi += 32u)
-      sj += vload4(0, part_inj + ((size_t)pi * (size_t)M + (size_t)m) * 4ul);
-  }
   float8 a = (float8)(0.0f);
   int p = 0;
   for (; p + 3 < P_split; p += 4) {
@@ -4440,6 +4435,11 @@ __kernel void gr_red_silu_i8_inj(
   for (; p < P_split; ++p) {
     size_t b0 = ((size_t)p * (size_t)M + (size_t)m) * 256ul;
     a += as_float8(intel_sub_group_block_read8((const __global uint *)(part + b0)));
+  }
+  float4 sj = (float4)(0.0f);
+  if (Y_inj != 0) {
+    for (uint pi = lane; pi < (uint)P_split; pi += 32u)
+      sj += vload4(0, part_inj + ((size_t)pi * (size_t)M + (size_t)m) * 4ul);
   }
   a *= scale;
   a = a / ((float8)(1.0f) + native_exp(-a));
@@ -4560,11 +4560,6 @@ __kernel void gr_red_silu_f16_inj(
   uint lane = get_local_id(0);
   uint m    = get_group_id(1);
   if ((int)m >= M) return;
-  float4 sj = (float4)(0.0f);
-  if (Y_inj != 0) {
-    for (uint pi = lane; pi < (uint)P_split; pi += 32u)
-      sj += vload4(0, part_inj + ((size_t)pi * (size_t)M + (size_t)m) * 4ul);
-  }
   float8 a = (float8)(0.0f);
   int p = 0;
   for (; p + 3 < P_split; p += 4) {
@@ -4579,6 +4574,11 @@ __kernel void gr_red_silu_f16_inj(
   for (; p < P_split; ++p) {
     size_t b0 = ((size_t)p * (size_t)M + (size_t)m) * 256ul;
     a += as_float8(intel_sub_group_block_read8((const __global uint *)(part + b0)));
+  }
+  float4 sj = (float4)(0.0f);
+  if (Y_inj != 0) {
+    for (uint pi = lane; pi < (uint)P_split; pi += 32u)
+      sj += vload4(0, part_inj + ((size_t)pi * (size_t)M + (size_t)m) * 4ul);
   }
   a *= scale;
   a = a / ((float8)(1.0f) + native_exp(-a));
@@ -5872,11 +5872,11 @@ __kernel void gdn_rmsnorm_gate_f16_am(
   uint vh   = get_group_id(0);
   uint m    = get_group_id(1);
   size_t off = (size_t)m * GDN_V + (size_t)vh * 128ul + (size_t)lane * 4ul;
-  float4 v = vload4(0, out_raw_m + off);
-  float rstd = rsqrt(sg32_sum(dot(v, v)) * (1.0f / 128.0f) + 1e-6f);
+  float4 v   = vload4(0, out_raw_m + off);
   ushort4 nw4 = vload4(0, norm_w_bf16 + lane * 4u);
+  float4 zv  = vload4(0, z_in_m + off);
+  float rstd = rsqrt(sg32_sum(dot(v, v)) * (1.0f / 128.0f) + 1e-6f);
   float4 nw = (float4)(bf16_to_f32(nw4.x), bf16_to_f32(nw4.y), bf16_to_f32(nw4.z), bf16_to_f32(nw4.w));
-  float4 zv = vload4(0, z_in_m + off);
   half4  yh = convert_half4(v * rstd * nw / ((float4)(1.0f) + native_exp(-zv)));
   vstore4(yh, 0, tmp_f16 + off);
   float4 av = fabs(convert_float4(yh));
@@ -5901,6 +5901,9 @@ __kernel void qsa_split_combine_am(
     float lp = part_ml[idx + 1ul];
     if (lp > 0.0f) m_max = fmax(m_max, part_ml[idx]);
   }
+  uint m = (uint)q_off + ms;
+  size_t goff = ((size_t)m * QSA_QH + (size_t)qh) * 256ul;
+  float8 gv = as_float8(intel_sub_group_block_read8((const __global uint *)(g_in_m + goff)));
   float8 acc = (float8)(0.0f);
   float l_tot = 0.0f;
   for (int p = 0; p < P_kv; ++p) {
@@ -5913,9 +5916,6 @@ __kernel void qsa_split_combine_am(
       acc = fma((float8)(w), as_float8(intel_sub_group_block_read8((const __global uint *)po)), acc);
     }
   }
-  uint m = (uint)q_off + ms;
-  size_t goff = ((size_t)m * QSA_QH + (size_t)qh) * 256ul;
-  float8 gv = as_float8(intel_sub_group_block_read8((const __global uint *)(g_in_m + goff)));
   half8  yh = convert_half8(acc * (1.0f / fmax(l_tot, 1e-20f)) / ((float8)(1.0f) + native_exp(-gv)));
   intel_sub_group_block_write_us8((__global ushort *)(o_fp16_m + goff), as_ushort8(yh));
   float8 av = fabs(convert_float8(yh));
@@ -5934,6 +5934,8 @@ __kernel void quant_f16_to_i8_from_am(
   uint lane = get_local_id(0);
   uint blk  = get_group_id(0);
   uint m    = get_group_id(1);
+  size_t base = (size_t)m * (size_t)K_dim + (size_t)blk * 256ul;
+  ushort8 xraw = intel_sub_group_block_read_us8((const __global ushort *)(x_f16 + base));
   __global const float *hp = head_am + (size_t)m * (size_t)n_am;
   float am = 0.0f;
   for (uint i = lane; i < (uint)n_am; i += 32u) am = fmax(am, hp[i]);
@@ -5941,8 +5943,7 @@ __kernel void quant_f16_to_i8_from_am(
   float sc   = (amax > 1e-12f) ? (amax * (1.0f / 127.0f)) : 0.0f;
   float isc  = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
   if (blk == 0u && lane == 0u) y_xsc[m] = sc;
-  size_t base = (size_t)m * (size_t)K_dim + (size_t)blk * 256ul;
-  float8 v = convert_float8(as_half8(intel_sub_group_block_read_us8((const __global ushort *)(x_f16 + base)))) * isc;
+  float8 v = convert_float8(as_half8(xraw)) * isc;
   uchar8 q = as_uchar8(convert_char8(clamp(convert_int8_rte(v), (int8)(-127), (int8)(127))));
   intel_sub_group_block_write_uc8((__global uchar *)(y_i8 + base), q);
 }
@@ -6200,6 +6201,10 @@ __kernel void df2_conv_prep_f16_am_p(
   uint blk  = get_group_id(0);
   uint m    = get_group_id(1);
   if ((int)m >= M) return;
+  uint ch  = blk * 256u;
+  uint pos = m % (uint)block_size;
+  ushort8 bk0_r = intel_sub_group_block_read_us8((const __global ushort *)(base_k + ch));
+  ushort8 x0_r  = intel_sub_group_block_read_us8((const __global ushort *)(x_in + (size_t)m * H_DIM + ch));
   uint g_abs     = blk * 16u + (lane & 15u);
   uint side0_off = (lane < 16u) ? g_abs : (128u + g_abs);
   uint side1_off = (lane < 16u) ? (256u + g_abs) : (384u + g_abs);
@@ -6213,15 +6218,13 @@ __kernel void df2_conv_prep_f16_am_p(
   }
   coef_out[cbase + side1_off] = v_s1;
   uint hs  = lane >> 4;
-  uint ch  = blk * 256u;
-  uint pos = m % (uint)block_size;
   float8 c0 = (float8)(
     intel_sub_group_shuffle(v_s0, hs + 0u),  intel_sub_group_shuffle(v_s0, hs + 2u),
     intel_sub_group_shuffle(v_s0, hs + 4u),  intel_sub_group_shuffle(v_s0, hs + 6u),
     intel_sub_group_shuffle(v_s0, hs + 8u),  intel_sub_group_shuffle(v_s0, hs + 10u),
     intel_sub_group_shuffle(v_s0, hs + 12u), intel_sub_group_shuffle(v_s0, hs + 14u));
-  float8 w0  = convert_float8(as_half8(intel_sub_group_block_read_us8((const __global ushort *)(base_k + ch)))) + c0;
-  float8 out = w0 * convert_float8(as_half8(intel_sub_group_block_read_us8((const __global ushort *)(x_in + (size_t)m * H_DIM + ch))));
+  float8 w0  = convert_float8(as_half8(bk0_r)) + c0;
+  float8 out = w0 * convert_float8(as_half8(x0_r));
   if (pos > 0u) {
     float8 c1 = (float8)(
       intel_sub_group_shuffle(v_s0, 16u + hs + 0u),  intel_sub_group_shuffle(v_s0, 16u + hs + 2u),
@@ -6254,34 +6257,41 @@ __kernel void df2_conv_res_ss_am_p(
   if ((int)m >= M) return;
   uint pos   = m % (uint)block_size;
   uint ch    = blk * 256u;
-  uint g0    = blk * 16u + (lane >> 4);
+  uint hs    = lane >> 4;
   size_t cbase = (size_t)m * 512ul + 256ul;
   size_t bbase = 2ul * H_DIM;
   size_t x_st  = (size_t)M * H_DIM;
-  float8 c0 = (float8)(
-    coef[cbase + g0 + 0u],  coef[cbase + g0 + 2u],  coef[cbase + g0 + 4u],  coef[cbase + g0 + 6u],
-    coef[cbase + g0 + 8u],  coef[cbase + g0 + 10u], coef[cbase + g0 + 12u], coef[cbase + g0 + 14u]);
-  float8 w0  = convert_float8(as_half8(intel_sub_group_block_read_us8((const __global ushort *)(base_k + bbase + ch)))) + c0;
+  // 1 coalesced coef load per lane (lanes 0..15 -> side1_t0, lanes 16..31 -> side1_t1) instead of 16 scalar loads!
+  float c_lane = coef[cbase + ((lane < 16u) ? 0ul : 128ul) + (size_t)(blk * 16u + (lane & 15u))];
+  ushort8 bk0_r = intel_sub_group_block_read_us8((const __global ushort *)(base_k + bbase + ch));
   float8 vx0 = (float8)(0.0f);
   for (int p = 0; p < P_x; ++p)
     vx0 += as_float8(intel_sub_group_block_read8((const __global uint *)(x_part + (size_t)p * x_st + (size_t)m * H_DIM + ch)));
+  float8 c0 = (float8)(
+    intel_sub_group_shuffle(c_lane, hs + 0u),  intel_sub_group_shuffle(c_lane, hs + 2u),
+    intel_sub_group_shuffle(c_lane, hs + 4u),  intel_sub_group_shuffle(c_lane, hs + 6u),
+    intel_sub_group_shuffle(c_lane, hs + 8u),  intel_sub_group_shuffle(c_lane, hs + 10u),
+    intel_sub_group_shuffle(c_lane, hs + 12u), intel_sub_group_shuffle(c_lane, hs + 14u));
+  float8 w0  = convert_float8(as_half8(bk0_r)) + c0;
   float8 out = w0 * vx0;
   if (pos > 0u) {
-    float8 c1 = (float8)(
-      coef[cbase + 128ul + g0 + 0u],  coef[cbase + 128ul + g0 + 2u],
-      coef[cbase + 128ul + g0 + 4u],  coef[cbase + 128ul + g0 + 6u],
-      coef[cbase + 128ul + g0 + 8u],  coef[cbase + 128ul + g0 + 10u],
-      coef[cbase + 128ul + g0 + 12u], coef[cbase + 128ul + g0 + 14u]);
-    float8 w1  = convert_float8(as_half8(intel_sub_group_block_read_us8((const __global ushort *)(base_k + bbase + H_DIM + ch)))) + c1;
+    ushort8 bk1_r = intel_sub_group_block_read_us8((const __global ushort *)(base_k + bbase + H_DIM + ch));
     float8 vx1 = (float8)(0.0f);
     for (int p = 0; p < P_x; ++p)
       vx1 += as_float8(intel_sub_group_block_read8((const __global uint *)(x_part + (size_t)p * x_st + (size_t)(m - 1u) * H_DIM + ch)));
+    float8 c1 = (float8)(
+      intel_sub_group_shuffle(c_lane, 16u + hs + 0u),  intel_sub_group_shuffle(c_lane, 16u + hs + 2u),
+      intel_sub_group_shuffle(c_lane, 16u + hs + 4u),  intel_sub_group_shuffle(c_lane, 16u + hs + 6u),
+      intel_sub_group_shuffle(c_lane, 16u + hs + 8u),  intel_sub_group_shuffle(c_lane, 16u + hs + 10u),
+      intel_sub_group_shuffle(c_lane, 16u + hs + 12u), intel_sub_group_shuffle(c_lane, 16u + hs + 14u));
+    float8 w1  = convert_float8(as_half8(bk1_r)) + c1;
     out = fma(w1, vx1, out);
   }
   __global float *rp = res_io + (size_t)m * H_DIM + ch;
+  ushort8 nw_r = intel_sub_group_block_read_us8((const __global ushort *)(norm_w + ch));
   out += as_float8(intel_sub_group_block_read8((const __global uint *)rp));
   intel_sub_group_block_write8((__global uint *)rp, as_uint8(out));
-  float8 nw = convert_float8(as_half8(intel_sub_group_block_read_us8((const __global ushort *)(norm_w + ch))));
+  float8 nw = convert_float8(as_half8(nw_r));
   float  ss = sg32_sum(dot(out.lo, out.lo) + dot(out.hi, out.hi));
   float8 vw = fabs(out * nw);
   float4 m4 = fmax(vw.lo, vw.hi);
@@ -6338,6 +6348,9 @@ __kernel void df2_rmsnorm_from_ss_am_i8(
   uint lane = get_local_id(0);
   uint blk  = get_group_id(0);
   uint m    = get_group_id(1);
+  uint ch   = blk * 256u;
+  float8 v  = as_float8(intel_sub_group_block_read8((const __global uint *)(res_in + (size_t)m * H_DIM + ch)));
+  ushort8 nwr = intel_sub_group_block_read_us8((const __global ushort *)(norm_w + ch));
   float ss_i = (lane < 8u) ? head_ss_am[(size_t)m * 16ul + lane]       : 0.0f;
   float am_i = (lane < 8u) ? head_ss_am[(size_t)m * 16ul + 8ul + lane] : 0.0f;
   float rstd = rsqrt(sg32_sum(ss_i) * (1.0f / 2048.0f) + 1e-6f);
@@ -6345,9 +6358,7 @@ __kernel void df2_rmsnorm_from_ss_am_i8(
   float sc   = (amax > 1e-12f) ? (amax * (1.0f / 127.0f)) : 0.0f;
   float isc  = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
   if (blk == 0u && lane == 0u) y_xsc[m] = sc;
-  uint ch   = blk * 256u;
-  float8 v  = as_float8(intel_sub_group_block_read8((const __global uint *)(res_in + (size_t)m * H_DIM + ch)));
-  float8 nw = convert_float8(as_half8(intel_sub_group_block_read_us8((const __global ushort *)(norm_w + ch))));
+  float8 nw = convert_float8(as_half8(nwr));
   float8 y  = v * rstd * nw;
   if (y_f16 != 0)
     intel_sub_group_block_write_us8((__global ushort *)(y_f16 + (size_t)m * H_DIM + ch), as_ushort8(convert_half8(y)));
@@ -6473,10 +6484,11 @@ __kernel void gr_up_split4_red_f16_am16(
   __global const float *p1 = part4 + ((size_t)m * 4ul + 1ul) * H_DIM + ch;
   __global const float *p2 = part4 + ((size_t)m * 4ul + 2ul) * H_DIM + ch;
   __global const float *p3 = part4 + ((size_t)m * 4ul + 3ul) * H_DIM + ch;
-  float4 s = as_float4(intel_sub_group_block_read4((const __global uint *)p0));
-  s += as_float4(intel_sub_group_block_read4((const __global uint *)p1));
-  s += as_float4(intel_sub_group_block_read4((const __global uint *)p2));
-  s += as_float4(intel_sub_group_block_read4((const __global uint *)p3));
+  float4 s0 = as_float4(intel_sub_group_block_read4((const __global uint *)p0));
+  float4 s1 = as_float4(intel_sub_group_block_read4((const __global uint *)p1));
+  float4 s2 = as_float4(intel_sub_group_block_read4((const __global uint *)p2));
+  float4 s3 = as_float4(intel_sub_group_block_read4((const __global uint *)p3));
+  float4 s  = ((s0 + s1) + s2) + s3;
   half4 vh = convert_half4(s * 0.25f);
   intel_sub_group_block_write_us4((__global ushort *)(mixed_out + (size_t)m * H_DIM + ch), as_ushort4(vh));
   if (head_am != 0) {
@@ -6497,6 +6509,8 @@ __kernel void quant_f16_to_i8_from_am128(
   uint lane = get_local_id(0);
   uint blk  = get_group_id(0);
   uint m    = get_group_id(1);
+  size_t base = (size_t)m * (size_t)K_dim + (size_t)blk * 128ul;
+  ushort4 xraw = intel_sub_group_block_read_us4((const __global ushort *)(x_f16 + base));
   __global const float *hp = head_am + (size_t)m * (size_t)n_am;
   float am = 0.0f;
   for (uint i = lane; i < (uint)n_am; i += 32u) am = fmax(am, hp[i]);
@@ -6504,8 +6518,7 @@ __kernel void quant_f16_to_i8_from_am128(
   float sc   = (amax > 1e-12f) ? (amax * (1.0f / 127.0f)) : 0.0f;
   float isc  = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
   if (blk == 0u && lane == 0u) y_xsc[m] = sc;
-  size_t base = (size_t)m * (size_t)K_dim + (size_t)blk * 128ul;
-  float4 v = convert_float4(as_half4(intel_sub_group_block_read_us4((const __global ushort *)(x_f16 + base)))) * isc;
+  float4 v = convert_float4(as_half4(xraw)) * isc;
   uchar4 q = as_uchar4(convert_char4(clamp(convert_int4_rte(v), (int4)(-127), (int4)(127))));
   intel_sub_group_block_write_uc4((__global uchar *)(y_i8 + base), q);
 }
@@ -6526,21 +6539,24 @@ __kernel void gdn_conv_silu_prenorm_mblk_par(
   uint grp  = get_group_id(0);
   uint m    = get_group_id(1);
   if (grp == 64u) {
+    size_t idx = (size_t)m * GDN_VH + lane;
+    float b_in = b_in_m[idx];
+    float a_in = a_in_m[idx];
     float dt_b = bf16_to_f32(dt_bias[lane]);
     float ea   = exp(bf16_to_f32(a_log[lane]));
-    size_t idx = (size_t)m * GDN_VH + lane;
-    b_m[idx] = 1.0f / (1.0f + exp(-b_in_m[idx]));
-    float av = a_in_m[idx] + dt_b;
+    b_m[idx] = 1.0f / (1.0f + exp(-b_in));
+    float av = a_in + dt_b;
     float sp = (av > 20.0f) ? av : log(1.0f + exp(av));
     a_m[idx] = exp(-sp * ea);
     return;
   }
+  uint c0 = grp * 128u + lane * 4u;
+  ushort16 w16 = vload16(0, conv_w_bf16 + c0 * 4u);
   int ci = (int)m / B;
   int t  = (int)m - ci * B;
   int m0 = ci * B;
   int sl = slot_arr[ci];
   __global const float *cs = conv_pool + (size_t)sl * (3ul * GDN_QKV);
-  uint c0 = grp * 128u + lane * 4u;
   float4 s0, s1, s2, s3;
   s3 = vload4(0, qkv_in_m + (size_t)m * GDN_QKV + c0);
   if (t == 0) {
@@ -6560,7 +6576,6 @@ __kernel void gdn_conv_silu_prenorm_mblk_par(
     s1 = vload4(0, qkv_in_m + (size_t)(m - 2u) * GDN_QKV + c0);
     s2 = vload4(0, qkv_in_m + (size_t)(m - 1u) * GDN_QKV + c0);
   }
-  ushort16 w16 = vload16(0, conv_w_bf16 + c0 * 4u);
   float4 w0 = (float4)(bf16_to_f32(w16.s0), bf16_to_f32(w16.s4), bf16_to_f32(w16.s8), bf16_to_f32(w16.sc));
   float4 w1 = (float4)(bf16_to_f32(w16.s1), bf16_to_f32(w16.s5), bf16_to_f32(w16.s9), bf16_to_f32(w16.sd));
   float4 w2 = (float4)(bf16_to_f32(w16.s2), bf16_to_f32(w16.s6), bf16_to_f32(w16.sa), bf16_to_f32(w16.se));
@@ -6589,16 +6604,19 @@ __kernel void gdn_conv_silu_prenorm_batch_par(
   uint grp  = get_group_id(0);
   uint m    = get_group_id(1);
   if (grp == 64u) {
+    size_t idx = (size_t)m * GDN_VH + lane;
+    float b_in = b_in_m[idx];
+    float a_in = a_in_m[idx];
     float dt_b = bf16_to_f32(dt_bias[lane]);
     float ea   = exp(bf16_to_f32(a_log[lane]));
-    size_t idx = (size_t)m * GDN_VH + lane;
-    b_m[idx] = 1.0f / (1.0f + exp(-b_in_m[idx]));
-    float av = a_in_m[idx] + dt_b;
+    b_m[idx] = 1.0f / (1.0f + exp(-b_in));
+    float av = a_in + dt_b;
     float sp = (av > 20.0f) ? av : log(1.0f + exp(av));
     a_m[idx] = exp(-sp * ea);
     return;
   }
   uint c0 = grp * 128u + lane * 4u;
+  ushort16 w16 = vload16(0, conv_w_bf16 + c0 * 4u);
   float4 s0, s1, s2, s3;
   s3 = vload4(0, qkv_in_m + (size_t)m * GDN_QKV + c0);
   if (m == 0u) {
@@ -6618,7 +6636,6 @@ __kernel void gdn_conv_silu_prenorm_batch_par(
     s1 = vload4(0, qkv_in_m + (size_t)(m - 2u) * GDN_QKV + c0);
     s2 = vload4(0, qkv_in_m + (size_t)(m - 1u) * GDN_QKV + c0);
   }
-  ushort16 w16 = vload16(0, conv_w_bf16 + c0 * 4u);
   float4 w0 = (float4)(bf16_to_f32(w16.s0), bf16_to_f32(w16.s4), bf16_to_f32(w16.s8), bf16_to_f32(w16.sc));
   float4 w1 = (float4)(bf16_to_f32(w16.s1), bf16_to_f32(w16.s5), bf16_to_f32(w16.s9), bf16_to_f32(w16.sd));
   float4 w2 = (float4)(bf16_to_f32(w16.s2), bf16_to_f32(w16.s6), bf16_to_f32(w16.sa), bf16_to_f32(w16.se));

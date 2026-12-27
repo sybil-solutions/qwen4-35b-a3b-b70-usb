@@ -815,6 +815,39 @@ B70Ctx *b70_open(const char *libusb_path, int reset_gt) {
   p_claim_if(c->uh, 0);
   p_set_alt(c->uh, 0, 0);
 
+  // Auto-recover stuck ASM2464 C4xx DMA / PCIe TLP bridge if prior process exited mid-transfer!
+  {
+    uint8_t c450 = 0, b296 = 0;
+    if (p_ctrl_xfer(c->uh, 0xC0, 0xE4, 0xC450, 0, &c450, 1, 1000) == 1 &&
+        p_ctrl_xfer(c->uh, 0xC0, 0xE4, 0xB296, 0, &b296, 1, 1000) == 1 &&
+        (c450 != 0 || (b296 & 0x01u))) {
+      fprintf(stderr, "b70_native: recovering stuck ASM2464 bridge (C450=0x%02x B296=0x%02x)...\n", c450, b296);
+      uint8_t v = 0;
+      if (p_ctrl_xfer(c->uh, 0xC0, 0xE4, 0xC42A, 0, &v, 1, 1000) == 1)
+        p_ctrl_xfer(c->uh, 0x40, 0xE5, 0xC42A, (uint16_t)(v | 0x01u), NULL, 0, 1000);
+      if (p_ctrl_xfer(c->uh, 0xC0, 0xE4, 0x900B, 0, &v, 1, 1000) == 1)
+        p_ctrl_xfer(c->uh, 0x40, 0xE5, 0x900B, (uint16_t)(v | 0x01u), NULL, 0, 1000);
+      if (p_ctrl_xfer(c->uh, 0xC0, 0xE4, 0xC42A, 0, &v, 1, 1000) == 1)
+        p_ctrl_xfer(c->uh, 0x40, 0xE5, 0xC42A, (uint16_t)(v | 0x08u), NULL, 0, 1000);
+      if (p_ctrl_xfer(c->uh, 0xC0, 0xE4, 0xC42A, 0, &v, 1, 1000) == 1)
+        p_ctrl_xfer(c->uh, 0x40, 0xE5, 0xC42A, (uint16_t)(v & ~0x01u), NULL, 0, 1000);
+      if (p_ctrl_xfer(c->uh, 0xC0, 0xE4, 0x900B, 0, &v, 1, 1000) == 1)
+        p_ctrl_xfer(c->uh, 0x40, 0xE5, 0x900B, (uint16_t)(v & ~0x01u), NULL, 0, 1000);
+      if (p_ctrl_xfer(c->uh, 0xC0, 0xE4, 0xC42A, 0, &v, 1, 1000) == 1)
+        p_ctrl_xfer(c->uh, 0x40, 0xE5, 0xC42A, (uint16_t)(v & ~0x08u), NULL, 0, 1000);
+      if (p_ctrl_xfer(c->uh, 0xC0, 0xE4, 0xB298, 0, &v, 1, 1000) == 1) {
+        p_ctrl_xfer(c->uh, 0x40, 0xE5, 0xB298, (uint16_t)(v | 0x04u), NULL, 0, 1000);
+        usleep(10000);
+        p_ctrl_xfer(c->uh, 0x40, 0xE5, 0xB298, (uint16_t)(v & ~0x04u), NULL, 0, 1000);
+      }
+      p_ctrl_xfer(c->uh, 0x40, 0xE5, 0x900B, 0x00, NULL, 0, 1000);
+      p_ctrl_xfer(c->uh, 0x40, 0xE5, 0xB296, 0x08, NULL, 0, 1000);
+      p_ctrl_xfer(c->uh, 0x40, 0xE5, 0xB296, 0x01, NULL, 0, 1000);
+      p_ctrl_xfer(c->uh, 0x40, 0xE5, 0xB296, 0x02, NULL, 0, 1000);
+      usleep(20000);
+    }
+  }
+
   c->u_fence = 11; // proven safe under load (tgusb.c)
   const char *fenv = getenv("B70_FAST_SUBMIT");
   c->fast_submit = (fenv && fenv[0] == '0') ? 0 : 1;
