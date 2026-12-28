@@ -668,14 +668,14 @@ struct NgramMacEngine {
 
   void lookup_multi_block(const int *slot_arr, const int *toks_cb, int C, int B, uint16_t *ple_f16_out) {
     int M = C * B;
-    std::vector<uint32_t> uids((size_t)M * N_HEADS);
+    uint32_t uids[MAX_MBLK_M * N_HEADS];
     for (int ci = 0; ci < C; ++ci) {
       int sl = slot_arr[ci];
       compute_uids(slot_hist[sl][0], slot_hist[sl][1],
                    toks_cb + ci * B, B,
-                   uids.data() + (size_t)(ci * B) * N_HEADS);
+                   uids + (size_t)(ci * B) * N_HEADS);
     }
-    fetch_and_decode(uids.data(), M, ple_f16_out);
+    fetch_and_decode(uids, M, ple_f16_out);
   }
 };
 
@@ -1151,6 +1151,10 @@ struct Qwen4Engine {
   int override_df2_pdn24 = 0;     // Climb 50E: Optional DF2 p_dn override at M=17..24 (e.g. 16)!
   int use_i8_nt1_mask    = 12;    // Climb 52-53: 12=2x-occupancy 3-deep 16x16/32x16 on DFlash2 N>=2048 (0-ULP exact, beats 16x32/32x32 on C1-C8!)
   int override_df2_plx   = 8;     // Climb 52-53: DFlash2 ESIMD W8A8 WG size=8 (beats 16 across C1/C2/C4/C8, 0-ULP exact!)
+  int use_df2_q16        = 0;     // Climb 54: 1=2x-occupancy k_quant_i8_am128 (16/48 WGs/tok) in DFlash2 FAST_AM helpers (0-ULP exact!)
+  int use_moe_overlap    = 3;     // Climb 55: 3=0-ULP GDN/MoE wave overlap @ M>=9 (fops||k_quant, rt_red||sh_gu, sh_dn||swg, sh_red||kdn -> -40 barriers/rnd!)
+  int use_direct_sram    = 1;     // Climb 55: 1=0-ULP direct SRAM_D2H output + DFlash2 prep||quant_am & qknr||emb_k6 (-4 barriers + zero k_copy_i32!)
+  int use_skip_tail_draft = 1;    // Climb 55: 1=skip wasted DFlash2 draft in step_multi_df2 when concurrency drop increases B (0-ULP exact!)
   bool hc_i8_ready      = false;  // Internal flag: emit_gr_mix already populated d_normed_q8 + d_normed_xsc for d_x_mixed!
   int  hc_head_am_n     = 128;    // Internal count of precomputed amax blocks in d_head_am (128 for Batched, 8 for Split4)!
   int use_fast_am       = 1;      // Climb 20: High-occupancy 256..1024-WG amax+quant for I8_DENSE=1 (100% bit-exact!)
@@ -2043,6 +2047,10 @@ struct Qwen4Engine {
     if (const char *s = getenv("QW4_DF2_PDN24"))     override_df2_pdn24 = atoi(s);
     if (const char *s = getenv("QW4_I8_NT1_MASK"))   use_i8_nt1_mask = atoi(s);
     if (const char *s = getenv("QW4_DF2_PLX"))       override_df2_plx = atoi(s);
+    if (const char *s = getenv("QW4_DF2_Q16"))       use_df2_q16 = atoi(s);
+    if (const char *s = getenv("QW4_MOE_OVERLAP"))   use_moe_overlap = atoi(s);
+    if (const char *s = getenv("QW4_DIRECT_SRAM"))   use_direct_sram = atoi(s);
+    if (const char *s = getenv("QW4_SKIP_TAIL_DRAFT")) use_skip_tail_draft = atoi(s);
     if (const char *s = getenv("QW4_FAST_AM"))       use_fast_am = atoi(s);
     if (const char *s = getenv("QW4_MOE_PGU32"))     override_moe_pgu32 = atoi(s);
     if (const char *s = getenv("QW4_MOE_GU_NT2"))    override_moe_gu_nt2 = atoi(s);
@@ -3045,7 +3053,7 @@ struct Qwen4Engine {
   }
 
   // Climb 12A/17A: FUSED LM-Head (INT8_G128 verify / VNNI-Q4_G128 draft-only -> direct k_tk2, ZERO d_part_dense!)
-  void emit_lm_topk32(uint64_t x_f16, int M, int P, uint64_t top32_dst, bool is_draft = false) {
+  void emit_lm_topk32(uint64_t x_f16, int M, int P, uint64_t top32_dst, bool is_draft = false, int flush_end = 1) {
     const int K_d = lm_head.K_dim, N_d = lm_head.N_dim, b = lm_head.bits;
     bool do_q4 = (is_draft && use_lm_mode >= 2 && lm_q4.q8 != 0);
     bool do_i8 = (!do_q4 && use_lm_mode >= 1 && use_lm_mode <= 2 && lm_i8.q8 != 0);
@@ -3080,7 +3088,7 @@ struct Qwen4Engine {
           dispatch_esimd(e_lm_q4_32, 2048u, 8u, ag, 9, 1);
         }
         uint64_t at2[4] = {d_am_val, d_am_idx, top32_dst, 6144ULL};
-        b70_batch_dispatch(b70, k_tk2_fast, (uint32_t)M, 1, 1, 32, 1, 1, at2, 4, 1);
+        b70_batch_dispatch(b70, k_tk2_fast, (uint32_t)M, 1, 1, 32, 1, 1, at2, 4, flush_end);
         return;
       } else if (do_q4 && use_q4_nt2) {
         uint32_t m_stride = (uint32_t)((M + 31) & ~31);
@@ -3127,10 +3135,10 @@ struct Qwen4Engine {
       b70_batch_dispatch(b70, k_tk1_f16, 32, (uint32_t)M, 1, 32, 1, 1, at1, 4, 1);
       if (use_tk2_fast) {
         uint64_t at2[4] = {d_am_val, d_am_idx, top32_dst, 3072ULL};
-        b70_batch_dispatch(b70, k_tk2_fast, (uint32_t)M, 1, 1, 32, 1, 1, at2, 4, 1);
+        b70_batch_dispatch(b70, k_tk2_fast, (uint32_t)M, 1, 1, 32, 1, 1, at2, 4, flush_end);
       } else {
         uint64_t at2[3] = {d_am_val, d_am_idx, top32_dst};
-        b70_batch_dispatch(b70, k_tk2, (uint32_t)M, 1, 1, 32, 1, 1, at2, 3, 1);
+        b70_batch_dispatch(b70, k_tk2, (uint32_t)M, 1, 1, 32, 1, 1, at2, 3, flush_end);
       }
       return;
     }
@@ -3144,7 +3152,7 @@ struct Qwen4Engine {
       uint32_t n_blks = (uint32_t)(N_d >> 7);
       dispatch_esimd(e_dpas8_k5_lm, n_blks, 4u, al, 9, 1);
       uint64_t at2[4] = {d_am_val, d_am_idx, top32_dst, (uint64_t)(n_blks * 3u)};
-      b70_batch_dispatch(b70, k_tk2_fast, (uint32_t)M, 1, 1, 32, 1, 1, at2, 4, 1);
+      b70_batch_dispatch(b70, k_tk2_fast, (uint32_t)M, 1, 1, 32, 1, 1, at2, 4, flush_end);
       return;
     }
     if (use_lm_f16 && M > 8 && b == 5) {
@@ -3160,7 +3168,7 @@ struct Qwen4Engine {
       uint64_t art[7] = {d_part_dense, lm_head.svh, d_am_val, d_am_idx, (uint64_t)M, (uint64_t)VOCAB, (uint64_t)pf};
       b70_batch_dispatch(b70, k_lm_red_tk1_f16, 32, (uint32_t)M, 1, 32, 1, 1, art, 7, 1);
       uint64_t at2[3] = {d_am_val, d_am_idx, top32_dst};
-      b70_batch_dispatch(b70, k_tk2, (uint32_t)M, 1, 1, 32, 1, 1, at2, 3, 1);
+      b70_batch_dispatch(b70, k_tk2, (uint32_t)M, 1, 1, 32, 1, 1, at2, 3, flush_end);
       return;
     }
     if (M == 1) {
@@ -3184,16 +3192,16 @@ struct Qwen4Engine {
       uint64_t art[7] = {d_part_dense, lm_head.svh, d_am_val, d_am_idx, (uint64_t)M, (uint64_t)VOCAB, (uint64_t)P};
       dispatch_esimd(e_lm_red_tk, (uint32_t)(128 * M), 8u, art, 7, 1);
       uint64_t at2[4] = {d_am_val, d_am_idx, top32_dst, 512ULL};
-      b70_batch_dispatch(b70, k_tk2_fast, (uint32_t)M, 1, 1, 32, 1, 1, at2, 4, 1);
+      b70_batch_dispatch(b70, k_tk2_fast, (uint32_t)M, 1, 1, 32, 1, 1, at2, 4, flush_end);
     } else {
       uint64_t art[7] = {d_part_dense, lm_head.svh, d_am_val, d_am_idx, (uint64_t)M, (uint64_t)VOCAB, (uint64_t)P};
       b70_batch_dispatch(b70, k_lm_red_tk1, 32, (uint32_t)M, 1, 32, 1, 1, art, 7, 1);
       if (use_tk2_fast) {
         uint64_t at2[4] = {d_am_val, d_am_idx, top32_dst, 3072ULL};
-        b70_batch_dispatch(b70, k_tk2_fast, (uint32_t)M, 1, 1, 32, 1, 1, at2, 4, 1);
+        b70_batch_dispatch(b70, k_tk2_fast, (uint32_t)M, 1, 1, 32, 1, 1, at2, 4, flush_end);
       } else {
         uint64_t at2[3] = {d_am_val, d_am_idx, top32_dst};
-        b70_batch_dispatch(b70, k_tk2, (uint32_t)M, 1, 1, 32, 1, 1, at2, 3, 1);
+        b70_batch_dispatch(b70, k_tk2, (uint32_t)M, 1, 1, 32, 1, 1, at2, 3, flush_end);
       }
     }
   }
@@ -3234,21 +3242,33 @@ struct Qwen4Engine {
     }
     if (grp_mode != 0) {
       const int M = ops[0].M, K_d = ops[0].W->K_dim;
+      bool fops_done = false;
       if (grp_mode == 3 && !ops[0].skip_had) {
         uint64_t aq[4] = {ops[0].x_f16, d_normed_q8, d_normed_xsc, (uint64_t)K_d};
         b70_batch_dispatch(b70, k_quant_i8_g128_x, (uint32_t)(K_d / 128), (uint32_t)M, 1, 32, 1, 1, aq, 4, 1);
       } else if (grp_mode == 1 && !ops[0].skip_had) {
         if (use_head_am && hc_i8_ready && ops[0].x_f16 == d_x_mixed && K_d == H_DIM) {
           hc_i8_ready = false; // Climb 42: Already quantized by fused gr_up_split4_red_f16_i8!
-        } else if (use_fast_am && use_head_am && use_q8_hc == 4 && M <= 64 && ops[0].x_f16 == d_x_mixed && K_d == H_DIM) {
-          uint64_t aq[6] = {ops[0].x_f16, d_head_am, d_normed_q8, d_normed_xsc, (uint64_t)K_d, (uint64_t)hc_head_am_n};
-          if (use_quant_16)
-            b70_batch_dispatch(b70, k_quant_i8_am128, (uint32_t)(K_d / 128), (uint32_t)M, 1, 32, 1, 1, aq, 6, 1);
-          else
-            b70_batch_dispatch(b70, k_quant_i8_am, (uint32_t)(K_d / 256), (uint32_t)M, 1, 32, 1, 1, aq, 6, 1);
         } else {
-          uint64_t aq[4] = {ops[0].x_f16, d_normed_q8, d_normed_xsc, (uint64_t)K_d};
-          b70_batch_dispatch(b70, k_quant_i8, 1, (uint32_t)M, 1, 32, 1, 1, aq, 4, 1);
+          // Climb 55: Overlap FP16 fops (in_a||in_b in GDN!) with k_quant_i8_am128 @ M>=9 (read-only d_x_mixed, 0-ULP!)
+          if (use_moe_overlap > 0 && M >= 9 && n_fops > 0) {
+            for (int i = 0; i < n_fops; ++i) {
+              emit_f16_mat(fops[i].W_va, fops[i].X_va, fops[i].Y_va,
+                           fops[i].M, fops[i].K_dim, fops[i].N_out, fops[i].scale, fops[i].act_mode,
+                           0, fops[i].W_inj, fops[i].Y_inj);
+            }
+            fops_done = true;
+          }
+          if (use_fast_am && use_head_am && use_q8_hc == 4 && M <= 64 && ops[0].x_f16 == d_x_mixed && K_d == H_DIM) {
+            uint64_t aq[6] = {ops[0].x_f16, d_head_am, d_normed_q8, d_normed_xsc, (uint64_t)K_d, (uint64_t)hc_head_am_n};
+            if (use_quant_16)
+              b70_batch_dispatch(b70, k_quant_i8_am128, (uint32_t)(K_d / 128), (uint32_t)M, 1, 32, 1, 1, aq, 6, 1);
+            else
+              b70_batch_dispatch(b70, k_quant_i8_am, (uint32_t)(K_d / 256), (uint32_t)M, 1, 32, 1, 1, aq, 6, 1);
+          } else {
+            uint64_t aq[4] = {ops[0].x_f16, d_normed_q8, d_normed_xsc, (uint64_t)K_d};
+            b70_batch_dispatch(b70, k_quant_i8, 1, (uint32_t)M, 1, 32, 1, 1, aq, 4, 1);
+          }
         }
       }
       int pi_arr[8] = {};
@@ -3261,11 +3281,12 @@ struct Qwen4Engine {
         pi_arr[i] = pi;
         if (pi > 1 || ops[i].y_is_f16) last_red = i;
       }
-      int p2_flush = (last_red >= 0 || n_fops > 0) ? 1 : flush_after;
+      int eff_nfops = fops_done ? 0 : n_fops;
+      int p2_flush = (last_red >= 0 || eff_nfops > 0) ? 1 : flush_after;
       for (int i = 0; i < n_ops; ++i) {
         const Exl3MatVA &W = *ops[i].W;
         bool need_r = (pi_arr[i] > 1 || ops[i].y_is_f16);
-        int fl = (n_fops == 0 && i == n_ops - 1) ? p2_flush : 0;
+        int fl = (eff_nfops == 0 && i == n_ops - 1) ? p2_flush : 0;
         if (grp_mode == 3)
           emit_i8_g128_dense_raw(W.i8, M, K_d, W.N_dim, pi_arr[i], need_r ? ops[i].part_va : ops[i].y_out, fl);
         else if (grp_mode == 2)
@@ -3273,10 +3294,10 @@ struct Qwen4Engine {
         else
           emit_i8_dense_raw(W.i8, M, K_d, W.N_dim, pi_arr[i], need_r ? ops[i].part_va : ops[i].y_out, fl);
       }
-      for (int i = 0; i < n_fops; ++i) {
+      for (int i = 0; i < eff_nfops; ++i) {
         emit_f16_mat(fops[i].W_va, fops[i].X_va, fops[i].Y_va,
                      fops[i].M, fops[i].K_dim, fops[i].N_out, fops[i].scale, fops[i].act_mode,
-                     (i == n_fops - 1) ? p2_flush : 0, fops[i].W_inj, fops[i].Y_inj);
+                     (i == eff_nfops - 1) ? p2_flush : 0, fops[i].W_inj, fops[i].Y_inj);
       }
       for (int i = 0; i <= last_red; ++i) {
         if (pi_arr[i] <= 1 && !ops[i].y_is_f16) continue;
@@ -4004,9 +4025,13 @@ struct Qwen4Engine {
        fuse_shg ? L.shared_gate : 0ULL, fuse_shg ? part_shg : 0ULL},
       {L.shared_gate, d_x_mixed, d_sh_gate,   M, H_DIM, 1,        1.0f, 0, 0ULL, 0ULL},
     };
-    // 1. True concurrent Router || SharedGate || Shared Gate+Up!
-    // Climb 13C/50D: Pass flush_after=0 so Phase 3 e_red(sh_g, sh_u) overlaps router topk (+ fused shared_gate reduce!)
-    emit_exl3_group(sops, 2, mfops, fuse_shg ? 1 : 2, 0, true);
+    const bool do_moe_ovl = (use_moe_overlap > 0 && M >= 9 && M <= 64 && !use_rt_pack_1wg && !fuse_shg &&
+                             L.sh_gate.i8_mode == 1 && L.sh_up.i8_mode == 1 && !hc_i8_ready);
+    if (!do_moe_ovl) {
+      // 1. True concurrent Router || SharedGate || Shared Gate+Up!
+      // Climb 13C/50D: Pass flush_after=0 so Phase 3 e_red(sh_g, sh_u) overlaps router topk (+ fused shared_gate reduce!)
+      emit_exl3_group(sops, 2, mfops, fuse_shg ? 1 : 2, 0, true);
+    }
 
     // 2+3. Fully overlapped Shared Expert SwiGLU+Down || Routed K=4 MoE (-160 barriers/pass + O(8) direct combine!)
     const int sh_dn_mode = L.sh_down.i8_mode;
@@ -4129,7 +4154,95 @@ struct Qwen4Engine {
       const bool sh_vnni = (sh_dn_mode == 0 && use_vnni_pf && M >= 128 && psd == 1);
       if (sh_vnni) sh_mp = ((M + 31) / 32) * 32;
 
-      if (M > 8 || use_rt_m8 >= 1) {
+      if (do_moe_ovl) {
+        // Climb 55: 0-ULP Wave-Overlapped MoE DAG (-40 full GPU barriers/round + 100% hidden k_quant/rt_red/rt_cnt/sh_swiglu/sh_down!)
+        // Wave 1: router || shared_gate || k_quant_i8_am128 -> Barrier 1
+        emit_f16_mat(L.router, d_x_mixed, xmx_rt ? (d_part_dense + (32ULL << 20)) : d_router_lg, M, H_DIM, N_EXPERT, 1.0f, 0, 0);
+        emit_f16_mat(L.shared_gate, d_x_mixed, d_sh_gate, M, H_DIM, 1, 1.0f, 0, 0);
+        if (use_fast_am && use_q8_hc == 4) {
+          uint64_t aq[6] = {d_x_mixed, d_head_am, d_normed_q8, d_normed_xsc, (uint64_t)H_DIM, (uint64_t)hc_head_am_n};
+          if (use_quant_16)
+            b70_batch_dispatch(b70, k_quant_i8_am128, (uint32_t)(H_DIM / 128), (uint32_t)M, 1, 32, 1, 1, aq, 6, 1);
+          else
+            b70_batch_dispatch(b70, k_quant_i8_am, (uint32_t)(H_DIM / 256), (uint32_t)M, 1, 32, 1, 1, aq, 6, 1);
+        } else {
+          uint64_t aq[4] = {d_x_mixed, d_normed_q8, d_normed_xsc, (uint64_t)H_DIM};
+          b70_batch_dispatch(b70, k_quant_i8, 1, (uint32_t)M, 1, 32, 1, 1, aq, 4, 1);
+        }
+        // Wave 2: sh_gate || sh_up || router_topk -> Barrier 2
+        int pi_sh = pick_i8_dense_p(M, H_DIM, FF_DIM, 1);
+        emit_i8_dense_raw(L.sh_gate.i8, M, H_DIM, FF_DIM, pi_sh, (pi_sh > 1) ? d_part_dense : d_sh_g, 0);
+        emit_i8_dense_raw(L.sh_up.i8,   M, H_DIM, FF_DIM, pi_sh, (pi_sh > 1) ? (d_part_dense + (16ULL << 20)) : d_sh_u, 0);
+        if (xmx_rt) {
+          uint64_t arp[5] = {d_part_dense + (32ULL << 20), d_rt_eids, d_rt_ws, (uint64_t)M, 16ULL};
+          b70_batch_dispatch(b70, k_rt_red_par, 1, (uint32_t)M, 1, 32, 1, 1, arp, 5, 1);
+        } else {
+          uint64_t arp[4] = {d_router_lg, d_rt_eids, d_rt_ws, (uint64_t)M};
+          b70_batch_dispatch(b70, k_rt_par, 1, (uint32_t)M, 1, 32, 1, 1, arp, 4, 1);
+        }
+        // Wave 3: sh_gate/sh_up reduce (if pi_sh > 1) || e_rt_cnt -> Barrier 3
+        if (pi_sh > 1) {
+          uint64_t arg[6] = {d_part_dense,                 d_sh_g, 0ULL, (uint64_t)M, (uint64_t)FF_DIM, (uint64_t)pi_sh};
+          uint64_t aru[6] = {d_part_dense + (16ULL << 20), d_sh_u, 0ULL, (uint64_t)M, (uint64_t)FF_DIM, (uint64_t)pi_sh};
+          b70_batch_dispatch(b70, k_df2_red, (uint32_t)(FF_DIM / 128), (uint32_t)M, 1, 32, 1, 1, arg, 6, 0);
+          b70_batch_dispatch(b70, k_df2_red, (uint32_t)(FF_DIM / 128), (uint32_t)M, 1, 32, 1, 1, aru, 6, 0);
+        }
+        {
+          uint64_t arc[4] = {d_rt_eids, d_exp_map, (uint64_t)M, (uint64_t)mb_max};
+          if (use_esimd_rt_pack)
+            dispatch_esimd(e_rt_cnt, 256u, 8u, arc, 4, 1);
+          else
+            b70_batch_dispatch(b70, k_rt_cnt, 8, 1, 1, 32, 1, 1, arc, 4, 1);
+        }
+        // Wave 4: emit_sh_swiglu || e_rt_pack -> Barrier 4
+        emit_sh_swiglu(sh_mp, 0);
+        {
+          uint64_t apk[11] = {d_rt_eids, d_rt_ws, d_exp_map, d_grp_eid, d_grp_toks, d_grp_ws, d_grp_cnt,
+                              d_n_grps, d_tok_slots, (uint64_t)M, (uint64_t)mb_max};
+          if (use_esimd_rt_pack)
+            dispatch_esimd(e_rt_pack, 256u, 8u, apk, 11, 1);
+          else
+            b70_batch_dispatch(b70, k_rt_pack, 8, 1, 1, 32, 1, 1, apk, 11, 1);
+        }
+        // Wave 5: hadg_dual (+ sh_down_gemm when ovl==1 or 4) -> Barrier 5
+        if (use_moe_overlap == 1 || use_moe_overlap == 4) emit_sh_down_gemm(sh_mp, false, 0);
+        {
+          uint64_t ahd[9] = {d_x_mixed, L.exp_pool, d_grp_eid, d_grp_toks, d_grp_cnt, d_xh_gu,
+                             d_n_grps, 0ULL, (uint64_t)mb_max};
+          if (((use_esimd_moe_glue & 1) && mb_max == 8) || ((use_esimd_moe_glue & 8) && mb_max == 16))
+            dispatch_esimd(e_moe_hadg_dual, (uint32_t)(16 * max_G), 4u, ahd, 9, 1);
+          else
+            b70_batch_dispatch(b70, k_moe_hadg_dual, H_DIM / 128, (uint32_t)max_G, 1, 32, 1, 1, ahd, 9, 1);
+        }
+        // Wave 6: kgu (+ sh_down_red when ovl==1; + sh_down_gemm when ovl==2) -> Barrier 6
+        if (use_moe_overlap == 1) emit_sh_down_red(0);
+        else if (use_moe_overlap == 2) emit_sh_down_gemm(sh_mp, false, 0);
+        {
+          uint64_t agu[8] = {d_xh_gu, L.exp_pool, d_grp_eid, d_grp_cnt, d_part_gu, d_n_grps, 0ULL, (uint64_t)p_gu};
+          uint32_t gu_tot = (uint32_t)((32 / nt_gu) * 2 * p_gu * max_G);
+          uint32_t gu_lx  = (uint32_t)((req_gu_lx > 1 && (gu_tot % (uint32_t)req_gu_lx) == 0u) ? req_gu_lx : 1);
+          b70_batch_dispatch(b70, kgu, gu_tot / gu_lx, 1, 1, gu_lx, 1, 1, agu, 8, 1);
+        }
+        // Wave 7: k_moe_swg (+ sh_down_red when ovl==2 or 4; + sh_down_gemm when ovl==3) -> Barrier 7
+        if (use_moe_overlap == 2 || use_moe_overlap == 4) emit_sh_down_red(0);
+        else if (use_moe_overlap == 3) emit_sh_down_gemm(sh_mp, false, 0);
+        {
+          uint64_t asw[9] = {d_part_gu, L.exp_pool, d_grp_eid, d_grp_cnt, d_xh_d,
+                             d_n_grps, 0ULL, (uint64_t)p_gu, (uint64_t)mb_max};
+          if ((use_esimd_moe_glue & 2) && mb_max == 8)
+            dispatch_esimd(e_moe_swg, (uint32_t)(4 * max_G), 4u, asw, 9, 1);
+          else
+            b70_batch_dispatch(b70, k_moe_swg, FF_DIM / 128, (uint32_t)max_G, 1, 32, 1, 1, asw, 9, 1);
+        }
+        // Wave 8: kdn (+ sh_down_red when ovl==3) -> Barrier 8
+        if (use_moe_overlap == 3) emit_sh_down_red(0);
+        {
+          uint64_t adn[8] = {d_xh_d, L.exp_pool, d_grp_eid, d_grp_cnt, d_part_d, d_n_grps, 0ULL, (uint64_t)p_dn};
+          uint32_t dn_tot = (uint32_t)((128 / nt_dn) * p_dn * max_G);
+          uint32_t dn_lx  = (uint32_t)((req_dn_lx_eff > 1 && (dn_tot % (uint32_t)req_dn_lx_eff) == 0u) ? req_dn_lx_eff : 1);
+          b70_batch_dispatch(b70, kdn, dn_tot / dn_lx, 1, 1, dn_lx, 1, 1, adn, 8, 1);
+        }
+      } else if (M > 8 || use_rt_m8 >= 1) {
         if (xmx_rt && fuse_shg) {
           uint64_t arp[7] = {d_part_dense + (32ULL << 20), part_shg, d_rt_eids, d_rt_ws, d_sh_gate, (uint64_t)M, 16ULL};
           b70_batch_dispatch(b70, k_rt_red_shg, 1, (uint32_t)M, 1, 32, 1, 1, arp, 7, 1);
@@ -4310,7 +4423,10 @@ struct Qwen4Engine {
       uint64_t a1[4] = {X_va, d_head_am, (uint64_t)K_dim, (uint64_t)nb};
       b70_batch_dispatch(b70, k_quant_am_blk, nb, (uint32_t)M, 1, 32, 1, 1, a1, 4, 1);
       uint64_t a2[6] = {X_va, d_head_am, d_normed_q8, d_normed_xsc, (uint64_t)K_dim, (uint64_t)nb};
-      b70_batch_dispatch(b70, k_quant_i8_am, nb, (uint32_t)M, 1, 32, 1, 1, a2, 6, 1);
+      if (use_df2_q16)
+        b70_batch_dispatch(b70, k_quant_i8_am128, (uint32_t)(K_dim / 128), (uint32_t)M, 1, 32, 1, 1, a2, 6, 1);
+      else
+        b70_batch_dispatch(b70, k_quant_i8_am, nb, (uint32_t)M, 1, 32, 1, 1, a2, 6, 1);
       return;
     }
     uint64_t aq[4] = {X_va, d_normed_q8, d_normed_xsc, (uint64_t)K_dim};
@@ -4373,7 +4489,10 @@ struct Qwen4Engine {
                         (uint64_t)M, (uint64_t)P_coef, (uint64_t)B};
       b70_batch_dispatch(b70, k_df2_conv_prep_am_p, 8, (uint32_t)M, 1, 32, 1, 1, a1, 9, 1);
       uint64_t a2[6] = {y_f16, d_head_am, d_normed_q8, d_normed_xsc, (uint64_t)H_DIM, 8ULL};
-      b70_batch_dispatch(b70, k_quant_i8_am, 8, (uint32_t)M, 1, 32, 1, 1, a2, 6, 1);
+      if (use_df2_q16)
+        b70_batch_dispatch(b70, k_quant_i8_am128, H_DIM / 128, (uint32_t)M, 1, 32, 1, 1, a2, 6, 1);
+      else
+        b70_batch_dispatch(b70, k_quant_i8_am, 8, (uint32_t)M, 1, 32, 1, 1, a2, 6, 1);
     } else if (fuse_lo && P_coef > 1) {
       if (use_q8_df2 == 2) {
         uint64_t acp[10] = {x_in, coef_part, coef_out, base_k, y_f16,
@@ -4429,7 +4548,10 @@ struct Qwen4Engine {
       uint64_t a1[5] = {swa_po, swa_ml, o_f16, d_head_am, (uint64_t)P_kv};
       b70_batch_dispatch(b70, k_df2_swac_am, 16, (uint32_t)M, 1, 32, 1, 1, a1, 5, 1);
       uint64_t a2[6] = {o_f16, d_head_am, d_normed_q8, d_normed_xsc, (uint64_t)H_DIM, 16ULL};
-      b70_batch_dispatch(b70, k_quant_i8_am, 8, (uint32_t)M, 1, 32, 1, 1, a2, 6, 1);
+      if (use_df2_q16)
+        b70_batch_dispatch(b70, k_quant_i8_am128, H_DIM / 128, (uint32_t)M, 1, 32, 1, 1, a2, 6, 1);
+      else
+        b70_batch_dispatch(b70, k_quant_i8_am, 8, (uint32_t)M, 1, 32, 1, 1, a2, 6, 1);
     } else if (use_q8_df2 == 2) {
       uint64_t asc[6] = {swa_po, swa_ml, o_f16, d_normed_q8, d_normed_xsc, (uint64_t)P_kv};
       b70_batch_dispatch(b70, k_df2_swac_i8, 1, (uint32_t)M, 1, 32, 1, 1, asc, 6, 1);
@@ -4445,7 +4567,10 @@ struct Qwen4Engine {
       uint64_t a1[7] = {gate_part, up_part, out_f16, d_head_am, (uint64_t)M, (uint64_t)FF, (uint64_t)P_gu};
       b70_batch_dispatch(b70, k_df2_swiglu_am_p, nb, (uint32_t)M, 1, 32, 1, 1, a1, 7, 1);
       uint64_t a2[6] = {out_f16, d_head_am, d_normed_q8, d_normed_xsc, (uint64_t)FF, (uint64_t)nb};
-      b70_batch_dispatch(b70, k_quant_i8_am, nb, (uint32_t)M, 1, 32, 1, 1, a2, 6, 1);
+      if (use_df2_q16)
+        b70_batch_dispatch(b70, k_quant_i8_am128, (uint32_t)(FF / 128), (uint32_t)M, 1, 32, 1, 1, a2, 6, 1);
+      else
+        b70_batch_dispatch(b70, k_quant_i8_am, nb, (uint32_t)M, 1, 32, 1, 1, a2, 6, 1);
     } else {
       if (P_gu > 1) {
         uint64_t arg[6] = {gate_part, gate_tmp, 0ULL, (uint64_t)M, (uint64_t)FF, (uint64_t)P_gu};
@@ -4626,7 +4751,7 @@ struct Qwen4Engine {
   }
 
   // Climb 14A: Multi-Slot DFlash2 Block Draft (full occupancy p_q=4, p_dn=8, p_kv=8 -> kills 6% occupancy stall!)
-  void emit_df2_mblk_draft(int C, int B, uint64_t SRAM_D2H, bool interleave_gdn_commit = false) {
+  void emit_df2_mblk_draft(int C, int B, uint64_t SRAM_D2H, bool interleave_gdn_commit = false, bool skip_emb = false) {
     int M = C * B;
     int p_q  = (override_df2_pq  > 0) ? override_df2_pq  : 4;
     int p_kv = (override_df2_pkv > 0) ? override_df2_pkv : 8;
@@ -4661,7 +4786,7 @@ struct Qwen4Engine {
         }
       }
     };
-    {
+    if (!skip_emb) {
       uint64_t ae[6] = {emb_trellis, emb_signs, d_df2_ids, d_df2_h16, 0ULL, (uint64_t)M};
       b70_batch_dispatch(b70, k_emb_k6, 8, (uint32_t)M, 1, 32, 1, 1, ae, 6, 1);
     }
@@ -4757,19 +4882,26 @@ struct Qwen4Engine {
       emit_df2_rmsnorm_cm(d_df2_res, df2.norm, d_df2_h16, M_msk, B);
       emit_df2_f16(df2.sel_hproj, d_df2_h16, d_part_dense + (48ULL << 20), M_msk, H_DIM, DF2_SEL_RANK, p_hp, 0, true);
       int p_lm = (M_msk <= 8) ? P_ver_lm : ((M_msk <= 16) ? 1 : 2);
-      emit_lm_topk32(d_df2_h16, M_msk, p_lm, d_top32_pkt, true);
+      if (use_direct_sram) {
+        emit_lm_topk32(d_df2_h16, M_msk, p_lm, SRAM_D2H, true, 0);
+        uint64_t arhp[6] = {d_part_dense + (48ULL << 20), 0ULL, SRAM_D2H + (uint64_t)(M_msk * 64 * 4),
+                            (uint64_t)M_msk, DF2_SEL_RANK, (uint64_t)p_hp};
+        b70_batch_dispatch(b70, k_df2_red, 2, (uint32_t)M_msk, 1, 32, 1, 1, arhp, 6, 0);
+      } else {
+        emit_lm_topk32(d_df2_h16, M_msk, p_lm, d_top32_pkt, true);
 
-      uint64_t arhp[6] = {d_part_dense + (48ULL << 20), 0ULL, d_df2_hp, (uint64_t)M_msk, DF2_SEL_RANK, (uint64_t)p_hp};
-      b70_batch_dispatch(b70, k_df2_red, 2, (uint32_t)M_msk, 1, 32, 1, 1, arhp, 6, 1);
-      uint64_t acp1[3] = {d_top32_pkt, SRAM_D2H, (uint64_t)(M_msk * 64)};
-      uint64_t acp2[3] = {d_df2_hp, SRAM_D2H + (uint64_t)(M_msk * 64 * 4), (uint64_t)(M_msk * DF2_SEL_RANK / 2)};
-      b70_batch_dispatch(b70, k_copy_i32, (uint32_t)((M_msk * 64 + 31) / 32), 1, 1, 32, 1, 1, acp1, 3, 0);
-      b70_batch_dispatch(b70, k_copy_i32, (uint32_t)((M_msk * DF2_SEL_RANK / 2 + 31) / 32), 1, 1, 32, 1, 1, acp2, 3, 0);
+        uint64_t arhp[6] = {d_part_dense + (48ULL << 20), 0ULL, d_df2_hp, (uint64_t)M_msk, DF2_SEL_RANK, (uint64_t)p_hp};
+        b70_batch_dispatch(b70, k_df2_red, 2, (uint32_t)M_msk, 1, 32, 1, 1, arhp, 6, 1);
+        uint64_t acp1[3] = {d_top32_pkt, SRAM_D2H, (uint64_t)(M_msk * 64)};
+        uint64_t acp2[3] = {d_df2_hp, SRAM_D2H + (uint64_t)(M_msk * 64 * 4), (uint64_t)(M_msk * DF2_SEL_RANK / 2)};
+        b70_batch_dispatch(b70, k_copy_i32, (uint32_t)((M_msk * 64 + 31) / 32), 1, 1, 32, 1, 1, acp1, 3, 0);
+        b70_batch_dispatch(b70, k_copy_i32, (uint32_t)((M_msk * DF2_SEL_RANK / 2 + 31) / 32), 1, 1, 32, 1, 1, acp2, 3, 0);
+      }
     }
   }
 
   // Climb 21/22C: Solo DFlash2 8-Token Parallel Block Forward (fuse_hi: qknr_p + fin_conv_p; fuse_lo: conv/norm!)
-  void emit_df2_block_draft(uint64_t SRAM_D2H, int interleave_gdn_na = 0) {
+  void emit_df2_block_draft(uint64_t SRAM_D2H, int interleave_gdn_na = 0, bool skip_emb = false) {
     int p_q  = (override_df2_pq  > 0) ? override_df2_pq  : 4;
     int p_kv = (override_df2_pkv > 0) ? override_df2_pkv : 8;
     int p_dn = (override_df2_pdn > 0) ? override_df2_pdn : 8;
@@ -4802,7 +4934,7 @@ struct Qwen4Engine {
       }
     };
     // Embed [anchor, MASK x 7] via on-GPU K=6 embed_tokens -> d_df2_h16!
-    {
+    if (!skip_emb) {
       uint64_t ae[6] = {emb_trellis, emb_signs, d_df2_ids, d_df2_h16, 0ULL, (uint64_t)DF2_BLK};
       b70_batch_dispatch(b70, k_emb_k6, 8, (uint32_t)DF2_BLK, 1, 32, 1, 1, ae, 6, 1);
     }
@@ -4899,14 +5031,21 @@ struct Qwen4Engine {
       int K7 = DF2_BLK - 1;
       emit_df2_rmsnorm_cm(d_df2_res, df2.norm, d_df2_h16, K7, DF2_BLK);
       emit_df2_f16(df2.sel_hproj, d_df2_h16, d_part_dense + (48ULL << 20), K7, H_DIM, DF2_SEL_RANK, 8, 0, true);
-      emit_lm_topk32(d_df2_h16, K7, P_ver_lm, d_top32_pkt, true);
+      if (use_direct_sram) {
+        emit_lm_topk32(d_df2_h16, K7, P_ver_lm, SRAM_D2H, true, 0);
+        uint64_t arhp[6] = {d_part_dense + (48ULL << 20), 0ULL, SRAM_D2H + (uint64_t)(K7 * 64 * 4),
+                            (uint64_t)K7, DF2_SEL_RANK, 8ULL};
+        b70_batch_dispatch(b70, k_df2_red, 2, (uint32_t)K7, 1, 32, 1, 1, arhp, 6, 0);
+      } else {
+        emit_lm_topk32(d_df2_h16, K7, P_ver_lm, d_top32_pkt, true);
 
-      uint64_t arhp[6] = {d_part_dense + (48ULL << 20), 0ULL, d_df2_hp, (uint64_t)K7, DF2_SEL_RANK, 8ULL};
-      b70_batch_dispatch(b70, k_df2_red, 2, (uint32_t)K7, 1, 32, 1, 1, arhp, 6, 1);
-      uint64_t acp1[3] = {d_top32_pkt, SRAM_D2H, (uint64_t)(K7 * 64)};
-      uint64_t acp2[3] = {d_df2_hp, SRAM_D2H + (uint64_t)(K7 * 64 * 4), (uint64_t)(K7 * DF2_SEL_RANK / 2)};
-      b70_batch_dispatch(b70, k_copy_i32, (uint32_t)((K7 * 64 + 31) / 32), 1, 1, 32, 1, 1, acp1, 3, 0);
-      b70_batch_dispatch(b70, k_copy_i32, (uint32_t)((K7 * DF2_SEL_RANK / 2 + 31) / 32), 1, 1, 32, 1, 1, acp2, 3, 0);
+        uint64_t arhp[6] = {d_part_dense + (48ULL << 20), 0ULL, d_df2_hp, (uint64_t)K7, DF2_SEL_RANK, 8ULL};
+        b70_batch_dispatch(b70, k_df2_red, 2, (uint32_t)K7, 1, 32, 1, 1, arhp, 6, 1);
+        uint64_t acp1[3] = {d_top32_pkt, SRAM_D2H, (uint64_t)(K7 * 64)};
+        uint64_t acp2[3] = {d_df2_hp, SRAM_D2H + (uint64_t)(K7 * 64 * 4), (uint64_t)(K7 * DF2_SEL_RANK / 2)};
+        b70_batch_dispatch(b70, k_copy_i32, (uint32_t)((K7 * 64 + 31) / 32), 1, 1, 32, 1, 1, acp1, 3, 0);
+        b70_batch_dispatch(b70, k_copy_i32, (uint32_t)((K7 * DF2_SEL_RANK / 2 + 31) / 32), 1, 1, 32, 1, 1, acp2, 3, 0);
+      }
     }
   }
 
@@ -5033,10 +5172,14 @@ struct Qwen4Engine {
       }
       // Final HC collapse -> Fused LM head (K=5) + Top-32 -> SRAM_D2H!
       emit_gr_mix(d_streams, final_hc, 0ULL, d_x_mixed, M, false);
-      emit_lm_topk32(d_x_mixed, M, (M == 1) ? P_m1_lm : P_ver_lm, d_top32_pkt);
-      {
-        uint64_t acp[3] = {d_top32_pkt, SRAM_D2H, (uint64_t)(M * 64)};
-        b70_batch_dispatch(b70, k_copy_i32, (uint32_t)((M * 64 + 31) / 32), 1, 1, 32, 1, 1, acp, 3, 0);
+      if (use_direct_sram) {
+        emit_lm_topk32(d_x_mixed, M, (M == 1) ? P_m1_lm : P_ver_lm, SRAM_D2H, false, 0);
+      } else {
+        emit_lm_topk32(d_x_mixed, M, (M == 1) ? P_m1_lm : P_ver_lm, d_top32_pkt);
+        {
+          uint64_t acp[3] = {d_top32_pkt, SRAM_D2H, (uint64_t)(M * 64)};
+          b70_batch_dispatch(b70, k_copy_i32, (uint32_t)((M * 64 + 31) / 32), 1, 1, 32, 1, 1, acp, 3, 0);
+        }
       }
       return b70_batch_end_record(b70, 1); // Rings CQ for 1-shot D2H!
     };
@@ -5063,10 +5206,14 @@ struct Qwen4Engine {
       for (int l = 0; l < N_LAYERS; ++l)
         emit_layer(l, C, 0, false, true, false, 0ULL, 0ULL, 0, 0);
       emit_gr_mix(d_streams, final_hc, 0ULL, d_x_mixed, C, false);
-      emit_lm_topk32(d_x_mixed, C, P_ver_lm, d_top32_pkt);
-      {
-        uint64_t acp[3] = {d_top32_pkt, SRAM_D2H, (uint64_t)(C * 64)};
-        b70_batch_dispatch(b70, k_copy_i32, (uint32_t)((C * 64 + 31) / 32), 1, 1, 32, 1, 1, acp, 3, 0);
+      if (use_direct_sram) {
+        emit_lm_topk32(d_x_mixed, C, P_ver_lm, SRAM_D2H, false, 0);
+      } else {
+        emit_lm_topk32(d_x_mixed, C, P_ver_lm, d_top32_pkt);
+        {
+          uint64_t acp[3] = {d_top32_pkt, SRAM_D2H, (uint64_t)(C * 64)};
+          b70_batch_dispatch(b70, k_copy_i32, (uint32_t)((C * 64 + 31) / 32), 1, 1, 32, 1, 1, acp, 3, 0);
+        }
       }
       rec_multi[C] = b70_batch_end_record(b70, 1);
     }
@@ -5327,14 +5474,21 @@ struct Qwen4Engine {
         emit_solo_commit_and_df2_ctx(na, d_df2_pos, 0);
         rec_df2_post[na] = b70_batch_end_record(b70, 0);
 
-        // Climb 10A/22A FUSED & OVERLAPPED: PLE+Direct GDN Commit(na) || DFlash2 ctx-KV append(na) + 7-Token Parallel Draft!
+        // Climb 10A/22A/55 FUSED & OVERLAPPED: PLE+Direct GDN Commit(na) || DFlash2 ctx-KV append(na) + 7-Token Parallel Draft!
         b70_batch_begin_record(b70);
         {
           uint64_t ap[3] = {SRAM_IN, d_df2_ids, d_df2_pos};
-          b70_batch_dispatch(b70, k_df2_prep, 1, 1, 1, 32, 1, 1, ap, 3, 1);
+          b70_batch_dispatch(b70, k_df2_prep, 1, 1, 1, 32, 1, 1, ap, 3, use_direct_sram ? 0 : 1);
         }
-        emit_solo_commit_and_df2_ctx(na, d_df2_pos, 1, df2_intl_gdn == 1);
-        emit_df2_block_draft(SRAM_D2H, (df2_intl_gdn == 1) ? na : 0);
+        if (use_direct_sram) {
+          emit_solo_commit_and_df2_ctx(na, d_df2_pos, 0, df2_intl_gdn == 1);
+          uint64_t ae[6] = {emb_trellis, emb_signs, d_df2_ids, d_df2_h16, 0ULL, (uint64_t)DF2_BLK};
+          b70_batch_dispatch(b70, k_emb_k6, 8, (uint32_t)DF2_BLK, 1, 32, 1, 1, ae, 6, 1);
+          emit_df2_block_draft(SRAM_D2H, (df2_intl_gdn == 1) ? na : 0, true);
+        } else {
+          emit_solo_commit_and_df2_ctx(na, d_df2_pos, 1, df2_intl_gdn == 1);
+          emit_df2_block_draft(SRAM_D2H, (df2_intl_gdn == 1) ? na : 0);
+        }
         rec_df2_post_draft[na] = b70_batch_end_record(b70, 1);
       }
 
@@ -5518,22 +5672,33 @@ struct Qwen4Engine {
           emit_layer(l, M, 0, false, false, true, 0ULL, 0ULL, 0, 0, C, B);
         emit_gr_mix(d_streams, final_hc, 0ULL, d_x_mixed, M, false);
         int p_lm_v = (M <= 8) ? P_ver_lm : 1;
-        emit_lm_topk32(d_x_mixed, M, p_lm_v, d_top32_pkt);
-        {
-          uint64_t acp[3] = {d_top32_pkt, SRAM_D2H, (uint64_t)(M * 64)};
-          b70_batch_dispatch(b70, k_copy_i32, (uint32_t)((M * 64 + 31) / 32), 1, 1, 32, 1, 1, acp, 3, 0);
+        if (use_direct_sram) {
+          emit_lm_topk32(d_x_mixed, M, p_lm_v, SRAM_D2H, false, 0);
+        } else {
+          emit_lm_topk32(d_x_mixed, M, p_lm_v, d_top32_pkt);
+          {
+            uint64_t acp[3] = {d_top32_pkt, SRAM_D2H, (uint64_t)(M * 64)};
+            b70_batch_dispatch(b70, k_copy_i32, (uint32_t)((M * 64 + 31) / 32), 1, 1, 32, 1, 1, acp, 3, 0);
+          }
         }
         rec_mblk_verify[C] = b70_batch_end_record(b70, 1);
 
-        // 2. Climb 12B FUSED & OVERLAPPED: PLE+30xGDN Commit (glx=4) || DF2 CtxAppend -> 5L DF2 Draft!
+        // 2. Climb 12B/55 FUSED & OVERLAPPED: PLE+30xGDN Commit (glx=4) || DF2 CtxAppend -> 5L DF2 Draft!
         b70_batch_begin_record(b70);
         {
           uint64_t ap[8] = {SRAM_IN, d_slot_arr, d_pos_arr, d_prev_pos_arr, d_nacc_arr, d_df2_ids,
                             (uint64_t)C, (uint64_t)B};
-          b70_batch_dispatch(b70, k_df2_prep_mblk, 1, 1, 1, 32, 1, 1, ap, 8, 1);
+          b70_batch_dispatch(b70, k_df2_prep_mblk, 1, 1, 1, 32, 1, 1, ap, 8, use_direct_sram ? 0 : 1);
         }
-        emit_mblk_commit_and_df2_ctx(C, B, 1, df2_intl_gdn == 1);
-        emit_df2_mblk_draft(C, B, SRAM_D2H, df2_intl_gdn == 1);
+        if (use_direct_sram) {
+          emit_mblk_commit_and_df2_ctx(C, B, 0, df2_intl_gdn == 1);
+          uint64_t ae[6] = {emb_trellis, emb_signs, d_df2_ids, d_df2_h16, 0ULL, (uint64_t)M};
+          b70_batch_dispatch(b70, k_emb_k6, 8, (uint32_t)M, 1, 32, 1, 1, ae, 6, 1);
+          emit_df2_mblk_draft(C, B, SRAM_D2H, df2_intl_gdn == 1, true);
+        } else {
+          emit_mblk_commit_and_df2_ctx(C, B, 1, df2_intl_gdn == 1);
+          emit_df2_mblk_draft(C, B, SRAM_D2H, df2_intl_gdn == 1);
+        }
         rec_df2_mblk_post_draft[C] = b70_batch_end_record(b70, 1);
 
         // 3. Cleanup-only Overlapped Multi-Slot In-Place Commit || DFlash2 CtxAppend!
@@ -5899,9 +6064,13 @@ struct Qwen4Engine {
       b70_batch_dispatch(b70, k_gather_last, HC_DIM / 128, (uint32_t)C, 1, 32, 1, 1, ag, 4, 1);
       emit_gr_mix(d_ple_gated, final_hc, 0ULL, d_x_mixed, C, false);
       int p_lm_c = (C <= 8) ? P_ver_lm : 1;
-      emit_lm_topk32(d_x_mixed, C, p_lm_c, d_top32_pkt);
-      uint64_t acp[3] = {d_top32_pkt, b70_sram_va(0), (uint64_t)(C * 64)};
-      b70_batch_dispatch(b70, k_copy_i32, (uint32_t)((C * 64 + 31) / 32), 1, 1, 32, 1, 1, acp, 3, 0);
+      if (use_direct_sram) {
+        emit_lm_topk32(d_x_mixed, C, p_lm_c, b70_sram_va(0), false, 1);
+      } else {
+        emit_lm_topk32(d_x_mixed, C, p_lm_c, d_top32_pkt);
+        uint64_t acp[3] = {d_top32_pkt, b70_sram_va(0), (uint64_t)(C * 64)};
+        b70_batch_dispatch(b70, k_copy_i32, (uint32_t)((C * 64 + 31) / 32), 1, 1, 32, 1, 1, acp, 3, 0);
+      }
     }
     int32_t pkts[MAX_SLOTS * 64] = {};
     b70_batch_submit_and_d2h(b70, pkts, (size_t)C * 256ULL, 120.0);
@@ -6502,12 +6671,21 @@ struct Qwen4Engine {
     }
     din[40] = DF2_MASK_ID;
 
-    if (all_done) {
+    int n_alive = 0;
+    for (int ci = 0; ci < C; ++ci) if (!out_done_flags[ci]) ++n_alive;
+    const bool skip_draft_for_b_grow = (use_skip_tail_draft && n_alive > 0 && mblk_B_for_C(n_alive) > B);
+
+    if (all_done || skip_draft_for_b_grow) {
       double tpo0 = now_ms();
       b70_sram_write(b70, 16, din, sizeof(din));
       b70_submit_recorded(b70, &rec_df2_mblk_post_only[C], 30.0);
       stats.ms_mtp_post += now_ms() - tpo0;
       stats.bytes_usb_h2d += sizeof(din);
+      if (skip_draft_for_b_grow) {
+        for (int ci = 0; ci < C; ++ci) {
+          if (!out_done_flags[ci]) out_next_drafts_c7[ci * 7] = -1;
+        }
+      }
     } else {
       // Climb 8A: Overlap Mac mini Engram prefetch for all C active anchor tokens during B70 DFlash2 draft!
       dispatch_group_t pf_grp = dispatch_group_create();

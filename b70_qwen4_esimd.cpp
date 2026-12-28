@@ -598,7 +598,8 @@ struct EsimdDpasStream {
             }
           }
         } else if constexpr (NT == 2 && MB == 32) {
-          // Climb 31: Decode B0 & B1, then 2x 512B block_load<uint64_t, 64> reused across BOTH tiles (2 loads vs 7!)
+          // Climb 31/54: Hoist 512B raw01 BEFORE decode_tile_b(B0/B1) + hoist raw23 BEFORE A0/A1 DPAS!
+          simd<uint64_t, 64> raw01 = block_load<uint64_t, 64>(reinterpret_cast<const uint64_t*>(xbase), xh_props);
           simd<uint32_t, W> dw0 = words_cur.template select<W, 1>(0);
           simd<uint32_t, W> dp0;
           dp0.template select<W - 1, 1>(1) = dw0.template select<W - 1, 1>(0);
@@ -615,8 +616,10 @@ struct EsimdDpasStream {
           simd<fp16, 256> B1;
           decode_tile_b(dw1, dp1, B1);
 
-          simd<uint64_t, 64> raw01 = block_load<uint64_t, 64>(reinterpret_cast<const uint64_t*>(xbase), xh_props);
           simd<fp16, 256> A01 = raw01.template bit_cast_view<fp16>().read();
+          simd<uint64_t, 64> raw23;
+          if (mrows > 16)
+            raw23 = block_load<uint64_t, 64>(reinterpret_cast<const uint64_t*>(xbase + 256), xh_props);
           {
             simd<fp16, 128> A0 = A01.template select<128, 1>(0).read();
             auto c00 = acc.template select<128, 1>((0 * 32 + 0) * 16);
@@ -632,7 +635,6 @@ struct EsimdDpasStream {
             c11 = xmx::dpas<8, 8, float, float, fp16, fp16>(simd<float, 128>(c11), B1, A1);
           }
           if (mrows > 16) {
-            simd<uint64_t, 64> raw23 = block_load<uint64_t, 64>(reinterpret_cast<const uint64_t*>(xbase + 256), xh_props);
             simd<fp16, 256> A23 = raw23.template bit_cast_view<fp16>().read();
             {
               simd<fp16, 128> A2 = A23.template select<128, 1>(0).read();
@@ -6349,6 +6351,7 @@ ESIMD_INLINE void run_lm_q4g128_topk(
     }
 
     for (int kg = 0; kg < kg_tot; ++kg) {
+      simd<fp16, MB> xsc_h = block_load<fp16, MB>(X_sc + (size_t)kg * (size_t)m_stride + m0, x_props);
       simd<int32_t, MB * 16> gacc = 0;
 #pragma unroll
       for (int pair = 0; pair < 2; ++pair) {
@@ -6427,7 +6430,7 @@ ESIMD_INLINE void run_lm_q4g128_topk(
           wsc = convert<float>(wsc_buf.template select<16, 1>(16).read());
         }
       }
-      simd<float, MB> xsc_v = convert<float>(block_load<fp16, MB>(X_sc + (size_t)kg * (size_t)m_stride + m0, x_props));
+      simd<float, MB> xsc_v = convert<float>(xsc_h);
       for (int m = 0; m < mrows; ++m) {
         float xs = float(xsc_v[m]);
         auto c = acc.template select<16, 1>(m * 16);
@@ -6612,6 +6615,7 @@ ESIMD_INLINE void run_q4g128_gemm_f16(
     wsc_all = wsr.template bit_cast_view<fp16>().read();
   }
   for (int kg = 0; kg < kg_tot; ++kg) {
+    simd<fp16, MB> xsc_h = block_load<fp16, MB>(X_sc + (size_t)kg * (size_t)m_stride + m0, x_props);
     simd<int32_t, MB * 16> gacc = 0;
 #pragma unroll
     for (int pair = 0; pair < 2; ++pair) {
@@ -6681,7 +6685,7 @@ ESIMD_INLINE void run_q4g128_gemm_f16(
     simd<float, 16> wsc = (kg_tot == 16)
         ? convert<float>(wsc_all.template select<16, 1>(kg * 16).read())
         : convert<float>(block_load<fp16, 16>(sc_base + (size_t)kg * 16u, w_props));
-    simd<float, MB> xsc_v = convert<float>(block_load<fp16, MB>(X_sc + (size_t)kg * (size_t)m_stride + m0, x_props));
+    simd<float, MB> xsc_v = convert<float>(xsc_h);
     for (int m = 0; m < mrows; ++m) {
       float xs = float(xsc_v[m]);
       auto c = acc.template select<16, 1>(m * 16);
@@ -7923,9 +7927,15 @@ struct EsimdRouterPackCnt {
     constexpr auto c_props = properties{cache_hint_L1<cache_hint::cached>, cache_hint_L2<cache_hint::cached>};
     int N = M * 8;
     uint32_t cnt = 0u;
-    int n_ch = (N + 31) >> 5;
-    for (int c = 0; c < n_ch; ++c) {
-      int base = c * 32;
+    int base = 0;
+    for (; base + 128 <= N; base += 128) {
+      simd<uint64_t, 64> raw = block_load<uint64_t, 64>(reinterpret_cast<const uint64_t*>(in_eids + base), c_props);
+      simd<int32_t, 128> ev = raw.bit_cast_view<int32_t>().read();
+#pragma unroll
+      for (int q = 0; q < 4; ++q)
+        cnt += sycl::ext::intel::esimd::cbit(sycl::ext::intel::esimd::pack_mask(ev.template select<32, 1>(q * 32) == eid));
+    }
+    for (; base < N; base += 32) {
       simd<int32_t, 32> ev = block_load<int32_t, 32>(in_eids + base, c_props);
       simd_mask<32> mk = (ev == eid);
       if (base + 32 > N) mk &= (simd<int32_t, 32>(base, 1) < N);
@@ -7980,10 +7990,34 @@ struct EsimdRouterPackGroups {
     }
 
     int N = M * 8;
-    uint32_t kg = 0u, t = 0u;
-    int n_ch = (N + 31) >> 5;
-    for (int c = 0; c < n_ch; ++c) {
-      int base = c * 32;
+    uint32_t kg = 0u, t = 0u, found = 0u;
+    int base = 0;
+    for (; base + 128 <= N && found < cnt; base += 128) {
+      simd<uint64_t, 64> raw = block_load<uint64_t, 64>(reinterpret_cast<const uint64_t*>(in_eids + base), c_props);
+      simd<int32_t, 128> ev128 = raw.bit_cast_view<int32_t>().read();
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        int qbase = base + q * 32;
+        uint32_t bits = sycl::ext::intel::esimd::pack_mask(ev128.template select<32, 1>(q * 32) == eid);
+        if (bits != 0u) {
+          simd<float, 32> wv = block_load<float, 32>(in_ws + qbase, c_props);
+          while (bits != 0u) {
+            uint32_t u = sycl::ext::intel::esimd::fbl(bits);
+            bits &= (bits - 1u);
+            uint32_t fl = (uint32_t)qbase + u;
+            uint32_t g  = g0 + kg;
+            uint32_t flat_out = g * (uint32_t)mb_max + t;
+            grp_toks[flat_out] = fl >> 3;
+            grp_ws[flat_out]   = float(wv[u]);
+            tok_slots[fl]      = (g << 8) | t;
+            ++found;
+            if (++t == (uint32_t)mb_max) { t = 0u; ++kg; }
+          }
+          if (found >= cnt) return;
+        }
+      }
+    }
+    for (; base < N && found < cnt; base += 32) {
       simd<int32_t, 32> ev = block_load<int32_t, 32>(in_eids + base, c_props);
       simd_mask<32> mk = (ev == eid);
       if (base + 32 > N) mk &= (simd<int32_t, 32>(base, 1) < N);
@@ -7999,8 +8033,10 @@ struct EsimdRouterPackGroups {
           grp_toks[flat_out] = fl >> 3;
           grp_ws[flat_out]   = float(wv[u]);
           tok_slots[fl]      = (g << 8) | t;
+          ++found;
           if (++t == (uint32_t)mb_max) { t = 0u; ++kg; }
         }
+        if (found >= cnt) return;
       }
     }
   }

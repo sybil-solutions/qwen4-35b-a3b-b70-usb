@@ -223,8 +223,8 @@ class GenRequest:
     img_pos_idx: Optional[np.ndarray] = None
     pos_3d: Optional[np.ndarray] = None
     next_pos_3d: int = 0
-    tok_q: queue.Queue = field(default_factory=queue.Queue)
     async_q: Optional[asyncio.Queue] = None
+    done_fut: Optional[asyncio.Future] = None
     loop: Optional[asyncio.AbstractEventLoop] = None
     done_ev: threading.Event = field(default_factory=threading.Event)
     cancelled: bool = False
@@ -237,12 +237,23 @@ class GenRequest:
     t_end: float = 0.0
 
     def push_tok(self, tid: Optional[int]):
-        self.tok_q.put(tid)
         if self.async_q is not None and self.loop is not None:
             try:
                 self.loop.call_soon_threadsafe(self.async_q.put_nowait, tid)
             except RuntimeError:
                 pass
+
+    def mark_done(self):
+        self.done_ev.set()
+        if self.done_fut is not None and self.loop is not None:
+            try:
+                self.loop.call_soon_threadsafe(self._resolve_fut)
+            except RuntimeError:
+                pass
+
+    def _resolve_fut(self):
+        if self.done_fut is not None and not self.done_fut.done():
+            self.done_fut.set_result(None)
 
 
 @dataclass
@@ -353,6 +364,9 @@ class EngineServer:
         self.b_c2 = min(8, max(2, int(os.environ.get("QW4_B_C2", "8"))))
         self.b_c4 = min(8, max(2, int(os.environ.get("QW4_B_C4", "6"))))
         self.b_c8 = max(2, int(os.environ.get("QW4_B_C8", "4")))
+        self.coalesce_init_s = float(os.environ.get("QW4_COALESCE_MS", "2.0")) * 1e-3
+        self.coalesce_ext_s  = float(os.environ.get("QW4_COALESCE_EXT_MS", "2.5")) * 1e-3
+        self.debug_batch = bool(int(os.environ.get("QW4_DEBUG_BATCH", "0")))
         self.pending: queue.Queue[GenRequest] = queue.Queue()
         self.worker_thread = threading.Thread(target=self._worker_loop, daemon=True)
         self.worker_thread.start()
@@ -462,7 +476,7 @@ class EngineServer:
         finally:
             req.t_end = time.perf_counter()
             req.push_tok(None)
-            req.done_ev.set()
+            req.mark_done()
 
     def _df2_draft_slot(self, slot: int, anchor_tok: int, k_want: int) -> List[int]:
         out = (ctypes.c_int * 7)()
@@ -505,7 +519,7 @@ class EngineServer:
                     r.finish_reason = "stop" if tok0 in EOS_IDS else "length"
                     r.t_end = time.perf_counter()
                     r.push_tok(None)
-                    r.done_ev.set()
+                    r.mark_done()
                     free_slots.append(sl)
                     return
                 drafts = self._df2_draft_slot(sl, tok0, 7) if use_df2 else []
@@ -518,7 +532,7 @@ class EngineServer:
                 r.error = str(e)
                 r.t_end = time.perf_counter()
                 r.push_tok(None)
-                r.done_ev.set()
+                r.mark_done()
                 free_slots.append(sl)
 
         def admit_batch(batch_reqs: List[GenRequest]):
@@ -546,7 +560,8 @@ class EngineServer:
                     cur_sum = L
             if cur_b:
                 buckets.append(cur_b)
-            print(f"[admit_batch] n={len(batch_reqs)} buckets={[[len(r.prompt_ids) for r in b] for b in buckets]} other={len(other_reqs)}", flush=True)
+            if self.debug_batch:
+                print(f"[admit_batch] n={len(batch_reqs)} buckets={[[len(r.prompt_ids) for r in b] for b in buckets]} other={len(other_reqs)}", flush=True)
 
             for bk in buckets:
                 if len(bk) < 2:
@@ -588,7 +603,7 @@ class EngineServer:
                             r.finish_reason = "stop" if tok0 in EOS_IDS else "length"
                             r.t_end = t_now
                             r.push_tok(None)
-                            r.done_ev.set()
+                            r.mark_done()
                             free_slots.append(sl)
                             continue
                         drafts = [int(dr_out[ci * 7 + k]) for k in range(K_init)]
@@ -602,7 +617,7 @@ class EngineServer:
                         r.error = str(e)
                         r.t_end = time.perf_counter()
                         r.push_tok(None)
-                        r.done_ev.set()
+                        r.mark_done()
                         free_slots.append(sls[ci])
             for r in other_reqs:
                 admit(r)
@@ -694,13 +709,16 @@ class EngineServer:
                     a.cur_tok = last_tid
                     a.pos += n_em
                     base7 = i * 7
-                    a.drafts = [int(ndr_buf[base7 + k]) for k in range(K_d)]
+                    if int(ndr_buf[base7]) < 0:
+                        a.drafts = []
+                    else:
+                        a.drafts = [int(ndr_buf[base7 + k]) for k in range(K_d)]
                     done = bool(od_buf[i]) or hit_eos or r.cancelled or (len(r.out_ids) >= r.max_tokens) or (a.pos + 9 >= stride)
                     if done:
                         r.finish_reason = "stop" if hit_eos else "length"
                         r.t_end = time.perf_counter()
                         r.push_tok(None)
-                        r.done_ev.set()
+                        r.mark_done()
                         free_slots.append(a.slot)
                     else:
                         next_active.append(a)
@@ -730,7 +748,7 @@ class EngineServer:
                         r.finish_reason = "stop" if tid in EOS_IDS else "length"
                         r.t_end = time.perf_counter()
                         r.push_tok(None)
-                        r.done_ev.set()
+                        r.mark_done()
                         free_slots.append(a.slot)
                     else:
                         next_active.append(a)
@@ -742,14 +760,14 @@ class EngineServer:
             batch = [first]
             # Short 4 ms coalesce window (extends +6 ms once >=2 requests arrive so all C=4..8 batch into 1 prefill!)
             t_start = time.perf_counter()
-            t_dead = t_start + 0.004
+            t_dead = t_start + self.coalesce_init_s
             while len(batch) < 8:
                 rem = t_dead - time.perf_counter()
                 if rem <= 0:
                     break
                 try:
                     batch.append(self.pending.get(timeout=rem))
-                    t_dead = min(t_start + 0.025, time.perf_counter() + 0.005)
+                    t_dead = min(t_start + 0.025, time.perf_counter() + self.coalesce_ext_s)
                 except queue.Empty:
                     break
             if len(batch) == 1:
@@ -869,8 +887,11 @@ def create_app(srv: EngineServer) -> FastAPI:
 
             return StreamingResponse(gen(), media_type="text/event-stream")
 
+        loop = asyncio.get_running_loop()
+        req.loop = loop
+        req.done_fut = loop.create_future()
         srv.submit(req)
-        await asyncio.get_running_loop().run_in_executor(None, req.done_ev.wait)
+        await req.done_fut
         if req.error:
             return JSONResponse({"error": req.error}, status_code=500)
         clean_ids = [t for t in req.out_ids if t not in EOS_IDS]
@@ -976,8 +997,11 @@ def create_app(srv: EngineServer) -> FastAPI:
 
             return StreamingResponse(gen(), media_type="text/event-stream")
 
+        loop = asyncio.get_running_loop()
+        req.loop = loop
+        req.done_fut = loop.create_future()
         srv.submit(req)
-        await asyncio.get_running_loop().run_in_executor(None, req.done_ev.wait)
+        await req.done_fut
         if req.error:
             return JSONResponse({"error": req.error}, status_code=500)
         clean_ids = [t for t in req.out_ids if t not in EOS_IDS]
@@ -1034,7 +1058,7 @@ def main():
         run_selftest=args.selftest,
     )
     app = create_app(srv)
-    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    uvicorn.run(app, host=args.host, port=args.port, log_level="warning", access_log=False)
 
 
 if __name__ == "__main__":
