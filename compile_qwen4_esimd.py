@@ -144,6 +144,10 @@ KERNELS = [
     "EsimdGrUpMixInt82D8x16Split4",
     "EsimdGrUpMixInt82D16x16Split4",
     "EsimdGrUpMixInt82D32x16Split4",
+    "EsimdGrUpMixInt82D32x16Split4L2C",
+    "EsimdHcInjF16",
+    "EsimdInt82DGemm32x16HcDown",
+    "EsimdInt82DGemm32x16HcDownL2C",
     "EsimdMoeHadGuDual",
     "EsimdMoeSwigluHadd",
     "EsimdMoeCombineApply",
@@ -152,6 +156,8 @@ KERNELS = [
     "EsimdRouterPackCnt",
     "EsimdRouterPackGroups",
     "EsimdRouterPack1Pass64",
+    "EsimdRouterPack1Pass128",
+    "EsimdRouterPack1Pass256",
     "EsimdTopk1F16",
 ]
 

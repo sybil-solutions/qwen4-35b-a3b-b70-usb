@@ -163,6 +163,8 @@ CL_KERNELS = [
     "gr_red_silu_am8", "quant_f32_to_i8_256",
     "gr_rmsnorm_i8s_p1", "gr_apply_rmsnorm_i8s_p1", "gr_rmsnorm_i8s_p2",
     "router_red_topk8_shg_par",
+    "df2_swa_attn_gqa2_split", "df2_swa_attn_gqa2_mblk_split",
+    "df2_swa_attn_gqa4_split", "df2_swa_attn_gqa4_mblk_split",
 ]
 
 ESIMD_KERNELS = [
@@ -207,9 +209,11 @@ ESIMD_KERNELS = [
     "EsimdInt82DGemm8x16L2C", "EsimdInt82DGemm16x16L2C", "EsimdInt82DGemm32x16L2C",
     "EsimdInt82DGemm16x32L2C", "EsimdInt82DGemm32x32L2C",
     "EsimdQ4G128Gemm8x32F16", "EsimdQ4G128Gemm16x32F16", "EsimdQ4G128Gemm32x32F16",
-    "EsimdGrUpMixInt82D8x16Split4", "EsimdGrUpMixInt82D16x16Split4", "EsimdGrUpMixInt82D32x16Split4",
+    "EsimdGrUpMixInt82D8x16Split4", "EsimdGrUpMixInt82D16x16Split4", "EsimdGrUpMixInt82D32x16Split4", "EsimdGrUpMixInt82D32x16Split4L2C",
+    "EsimdHcInjF16", "EsimdInt82DGemm32x16HcDown", "EsimdInt82DGemm32x16HcDownL2C",
     "EsimdMoeHadGuDual", "EsimdMoeSwigluHadd", "EsimdMoeCombineApply", "EsimdDpasK5LmTopk8", "EsimdLmRedTopk32",
     "EsimdRouterPackCnt", "EsimdRouterPackGroups", "EsimdRouterPack1Pass64",
+    "EsimdRouterPack1Pass128", "EsimdRouterPack1Pass256",
     "EsimdTopk1F16",
 ]
 

@@ -978,7 +978,7 @@ struct Qwen4Engine {
   const B70Kernel *k_am1 = nullptr, *k_am2 = nullptr, *k_tk1 = nullptr, *k_tk2 = nullptr, *k_tk2_fast = nullptr;
   const B70Kernel *k_df2_tap = nullptr, *k_df2_prep = nullptr, *k_df2_red = nullptr;
   const B70Kernel *k_df2_rmsnorm = nullptr, *k_df2_rmsnorm_cm = nullptr, *k_df2_conv = nullptr, *k_df2_qknr = nullptr;
-  const B70Kernel *k_df2_swa = nullptr, *k_df2_swac = nullptr, *k_df2_swiglu = nullptr;
+  const B70Kernel *k_df2_swa = nullptr, *k_df2_swa_gqa2 = nullptr, *k_df2_swa_gqa4 = nullptr, *k_df2_swac = nullptr, *k_df2_swiglu = nullptr;
   const B70Kernel *k_df2_rmsnorm_i8 = nullptr, *k_df2_rmsnorm_cm_i8 = nullptr, *k_df2_conv_i8 = nullptr, *k_df2_conv_norm_i8 = nullptr, *k_df2_conv_norm_f16 = nullptr;
   const B70Kernel *k_df2_swac_i8 = nullptr, *k_df2_swiglu_i8 = nullptr;
   const B70Kernel *k_quant_q4_g128_w = nullptr, *k_quant_q4_g32_w = nullptr, *k_quant_i8_g32_x = nullptr;
@@ -996,7 +996,7 @@ struct Qwen4Engine {
   const B70Kernel *k_gdn_cmblk = nullptr, *k_gdn_dmblk = nullptr;
   const B70Kernel *k_gdn_crep_mblk = nullptr, *k_gdn_crep_pn_mblk = nullptr, *k_gdn_drep_mblk = nullptr, *k_gdn_cadv = nullptr, *k_gdn_cadv_mblk = nullptr;
   const B70Kernel *k_qsa_nr_mblk = nullptr, *k_qsa_sp_mblk = nullptr;
-  const B70Kernel *k_df2_prep_mblk = nullptr, *k_df2_qknr_mblk = nullptr, *k_df2_swa_mblk = nullptr;
+  const B70Kernel *k_df2_prep_mblk = nullptr, *k_df2_qknr_mblk = nullptr, *k_df2_swa_mblk = nullptr, *k_df2_swa_gqa2_mblk = nullptr, *k_df2_swa_gqa4_mblk = nullptr;
   const B70Kernel *k_ple_mblk_wr = nullptr, *k_gdn_cmblk_pn_wr = nullptr, *k_gather_last = nullptr;
 
   // Kernel pointers (ESIMD)
@@ -1011,7 +1011,7 @@ struct Qwen4Engine {
   const B70Kernel *e_moe_gu16 = nullptr, *e_moe_dn16 = nullptr, *e_moe_gu16_nt4 = nullptr, *e_moe_dn16_nt4 = nullptr, *e_moe_gu16_swg = nullptr;
   const B70Kernel *e_moe_gu32 = nullptr, *e_moe_dn32 = nullptr;
   const B70Kernel *e_moe_gu64 = nullptr, *e_moe_dn64 = nullptr;
-  const B70Kernel *e_moe_hadg_dual = nullptr, *e_moe_swg = nullptr, *e_moe_cmbg = nullptr, *e_dpas8_k5_lm = nullptr, *e_lm_red_tk = nullptr, *e_rt_cnt = nullptr, *e_rt_pack = nullptr, *e_rt_pack_1p64 = nullptr;
+  const B70Kernel *e_moe_hadg_dual = nullptr, *e_moe_swg = nullptr, *e_moe_cmbg = nullptr, *e_dpas8_k5_lm = nullptr, *e_lm_red_tk = nullptr, *e_rt_cnt = nullptr, *e_rt_pack = nullptr, *e_rt_pack_1p64 = nullptr, *e_rt_pack_1p128 = nullptr, *e_rt_pack_1p256 = nullptr;
   const B70Kernel *e_f16_32 = nullptr, *e_f16_64 = nullptr, *e_f16_v1 = nullptr, *e_f16_8x16 = nullptr;
   const B70Kernel *e_f16_8x16_inj = nullptr, *e_f16_16x16_inj = nullptr, *e_f16_32x16_inj = nullptr;
   const B70Kernel *e_gr_up2d = nullptr, *e_gr_up8x16 = nullptr, *e_gr_up8x16_sp = nullptr, *e_gr_up16x16_sp = nullptr, *e_gr_up8x16_b = nullptr, *e_gr_up16x16_b = nullptr;
@@ -1019,7 +1019,8 @@ struct Qwen4Engine {
   const B70Kernel *e_q8g128_8_inj = nullptr, *e_q8g128_16_inj = nullptr, *e_q8g128_32_inj = nullptr, *e_gr_up_q8g128 = nullptr, *e_gr_up_q8g128_16 = nullptr;
   const B70Kernel *e_i8g128_8_inj = nullptr, *e_i8g128_16_inj = nullptr, *e_i8g128_32_inj = nullptr, *e_gr_up_i8g128 = nullptr;
   const B70Kernel *e_i82d_8_inj = nullptr, *e_i82d_16_inj = nullptr, *e_i82d_32_inj = nullptr, *e_gr_up_i82d = nullptr, *e_gr_up_i82d_16 = nullptr, *e_gr_up_i82d_32 = nullptr;
-  const B70Kernel *e_gr_up_i82d_8_sp4 = nullptr, *e_gr_up_i82d_16_sp4 = nullptr, *e_gr_up_i82d_32_sp4 = nullptr;
+  const B70Kernel *e_hc_inj_f16 = nullptr, *e_i82d_32_hcdown = nullptr, *e_i82d_32_hcdown_l2c = nullptr;
+  const B70Kernel *e_gr_up_i82d_8_sp4 = nullptr, *e_gr_up_i82d_16_sp4 = nullptr, *e_gr_up_i82d_32_sp4 = nullptr, *e_gr_up_i82d_32_sp4_l2c = nullptr;
   const B70Kernel *e_lm_i8_8 = nullptr, *e_lm_i8_16 = nullptr, *e_lm_i8_32 = nullptr;
   const B70Kernel *e_lm_q4_8 = nullptr, *e_lm_q4_16 = nullptr, *e_lm_q4_32 = nullptr;
   const B70Kernel *e_i8g128_f16_8 = nullptr, *e_i8g128_f16_16 = nullptr, *e_i8g128_f16_32 = nullptr;
@@ -1226,6 +1227,8 @@ struct Qwen4Engine {
   int use_q4_topk       = 3;      // Climb 61: 3=e_lm_q4_8 @ M<=8 (0-ULP C1 AL!) + e_q4g128_f16_*+EsimdTopk1F16 @ M>=9 (C2 401.5w, C4 509w!)
   int use_moe_fuse_norm = 0;      // Climb 41B A/B: 0 beats 1 by 1.5ms C8 trunk & 2.6ms C2 trunk (both 100% bit-exact)!
   int use_hc_split4     = 2;      // Climb 42: 4-stream split GR Up-Mix (512 thr @ M=8..32, 1x hc_up DRAM!) 2=8*M-WG red_am+quant_am (701.5w C8 / 311.2w C1!)
+  int use_hc_split_inj  = 1;      // Climb 72 LOCKED: 1=split M>16 HC Down (22.8KB pure) || concurrent EsimdHcInjF16 (12.5KB, C8 761.51w / C4 516.61w, 0-ULP!)
+  int use_df2_w_uc      = 1;      // Climb 73A LOCKED: 1=L2=uncached on DFlash2 W8A8 weights (M<=32) -> stops 235 MiB L2 thrashing (-0.08ms/rnd C1, -11.2ms C8 drf, 100% 0-ULP!)
   int override_hc_sp4_mb = 0;     // Climb 42: Optional MB override for Split4 at M>16 (0=32x16Split4, 16=16x16Split4)
   int use_esimd_moe_glue = 1;     // Climb 43: Bitmask 1=EsimdMoeHadGuDual (0-ULP exact!), 2=EsimdMoeSwigluHadd, 4=EsimdMoeCombineApply
   int use_k5_lm_topk8    = 0;     // Climb 43 A/B: Disabled (1024 thr +0.20ms slower than P_ver_lm=1 7760-thr EsimdDpasK5MB8!)
@@ -1246,7 +1249,7 @@ struct Qwen4Engine {
   int override_df2_plx   = 8;     // Climb 52-53: DFlash2 ESIMD W8A8 WG size=8 (beats 16 across C1/C2/C4/C8, 0-ULP exact!)
   int use_df2_q16        = 0;     // Climb 54: 1=2x-occupancy k_quant_i8_am128 (16/48 WGs/tok) in DFlash2 FAST_AM helpers (0-ULP exact!)
   int use_moe_overlap    = 3;     // Climb 55: 3=0-ULP GDN/MoE wave overlap @ M>=9 (fops||k_quant, rt_red||sh_gu, sh_dn||swg, sh_red||kdn -> -40 barriers/rnd!)
-  int use_rt_1pass       = 1;     // Climb 68B: 1=zero-atomic 1-pass uint16 bitonic ESIMD router pack (M<=8) + 7-Wave Collapsed MoE DAG (-40 e_rt_cnt & -40 barriers/rnd, 0-ULP!)
+  int use_rt_1pass       = 2;     // Climb 71A: 2=zero-atomic 1-pass uint16 bitonic ESIMD router pack (M<=32) + 7-Wave Collapsed MoE DAG (-40 e_rt_cnt & -40 full GPU barriers/rnd across C1/C2/C4/C8, 0-ULP!)
   int use_direct_sram    = 1;     // Climb 55: 1=0-ULP direct SRAM_D2H output + DFlash2 prep||quant_am & qknr||emb_k6 (-4 barriers + zero k_copy_i32!)
   int use_skip_tail_draft = 1;    // Climb 55: 1=skip wasted DFlash2 draft in step_multi_df2 when concurrency drop increases B (0-ULP exact!)
   int use_df2_l0_ovl      = 1;    // Climb 57B: LOCKED 1=overlap k_emb_k6 (Wave 2a) + L0.in_ln_p1 (Wave 4 || 5x qknr), 0-ULP!
@@ -1289,7 +1292,9 @@ struct Qwen4Engine {
   int override_df2_pkv  = 0;
   int override_df2_pdn  = 0;
   int override_df2_pgu  = 0;
-  int df2_swa_pkv       = 4;      // Climb 22 sweep: P_kv=4 beats P_kv=8 at ALL M=16 (-0.05ms), M=24 (-0.11ms), M=32 (-0.11ms)!
+  int df2_swa_pkv       = 4;      // Climb 71A: SWA split-K partitions for M>=16 (4/8/16; pairs with use_df2_swa_gqa!)
+  int df2_swa_pkv_solo  = 4;      // Climb 71A: SWA split-K partitions for M<=8 (4/8/16; pairs with use_df2_swa_gqa!)
+  int use_df2_swa_gqa   = 0;      // Climb 71A: 0=GQA1, 2=GQA2, 4=GQA4 DFlash2 SWA-2048 split-KV attention!
   int use_fused_moe_m16 = 0;  // Disabled: 370KB unrolled ISA thrashed 64KB I-cache; keep blazing e_moe_gu16 (lx=16)!
   int use_fused_moe_m8  = 0;
   int b_c2              = 8; // Climb 8B: B=8 (K=7) for C=2 (M=16 -> 310+ tok/s!)
@@ -2198,7 +2203,9 @@ struct Qwen4Engine {
     if (const char *s = getenv("QW4_DF2_FUSED_RED")) use_df2_fused_red = atoi(s);
     if (const char *s = getenv("QW4_DF2_FAST_AM"))   use_df2_fast_am = atoi(s);
     if (const char *s = getenv("QW4_GDN_ZC_COMMIT")) use_gdn_zc_commit = atoi(s);
-    if (const char *s = getenv("QW4_DF2_SWA_PKV"))   df2_swa_pkv = atoi(s);
+    if (const char *s = getenv("QW4_DF2_SWA_PKV"))      df2_swa_pkv = atoi(s);
+    if (const char *s = getenv("QW4_DF2_SWA_PKV_SOLO")) df2_swa_pkv_solo = atoi(s);
+    if (const char *s = getenv("QW4_DF2_SWA_GQA"))      use_df2_swa_gqa = atoi(s);
     if (const char *s = getenv("QW4_LM_MODE"))       use_lm_mode = atoi(s);
     if (const char *s = getenv("QW4_RT_PACK_1WG"))   use_rt_pack_1wg = atoi(s);
     if (const char *s = getenv("QW4_DF2_INTL_GDN"))  df2_intl_gdn = atoi(s);
@@ -2402,6 +2409,8 @@ struct Qwen4Engine {
     k_df2_conv    = need_k("df2_grouped_conv_f16");
     k_df2_qknr    = need_k("df2_qk_norm_rope_kv");
     k_df2_swa     = need_k("df2_swa_attn_split");
+    k_df2_swa_gqa2 = need_k("df2_swa_attn_gqa2_split");
+    k_df2_swa_gqa4 = need_k("df2_swa_attn_gqa4_split");
     k_df2_swac    = need_k("df2_swa_attn_combine");
     k_df2_swiglu  = need_k("df2_swiglu_f16");
     k_df2_rmsnorm_i8    = need_k("df2_rmsnorm_f16_i8");
@@ -2467,7 +2476,9 @@ struct Qwen4Engine {
     k_qsa_sp_mblk   = need_k("qsa_causal_attn_q8_mblk_split");
     k_df2_prep_mblk = need_k("df2_prepare_mblk_ids");
     k_df2_qknr_mblk = need_k("df2_qk_norm_rope_kv_mblk");
-    k_df2_swa_mblk  = need_k("df2_swa_attn_split_mblk");
+    k_df2_swa_mblk      = need_k("df2_swa_attn_split_mblk");
+    k_df2_swa_gqa2_mblk = need_k("df2_swa_attn_gqa2_mblk_split");
+    k_df2_swa_gqa4_mblk = need_k("df2_swa_attn_gqa4_mblk_split");
     k_ple_mblk_wr   = need_k("ple_dilated_conv_add_mblk_wr");
     k_gdn_cmblk_pn_wr = need_k("gdn_conv_silu_prenorm_mblk_wr");
     k_gather_last   = need_k("gather_last_streams_mblk");
@@ -2532,6 +2543,8 @@ struct Qwen4Engine {
     e_rt_cnt        = need_k("EsimdRouterPackCnt");
     e_rt_pack       = need_k("EsimdRouterPackGroups");
     e_rt_pack_1p64  = need_k("EsimdRouterPack1Pass64");
+    e_rt_pack_1p128 = need_k("EsimdRouterPack1Pass128");
+    e_rt_pack_1p256 = need_k("EsimdRouterPack1Pass256");
     e_f16_32      = need_k("EsimdF16Gemm2D32x32");
     e_f16_64      = need_k("EsimdF16Gemm2D64x16");
     e_f16_v1      = need_k("EsimdF16GemvM1");
@@ -2562,12 +2575,16 @@ struct Qwen4Engine {
     e_i82d_8_inj    = need_k("EsimdInt82DGemm8x16Inj");
     e_i82d_16_inj   = need_k("EsimdInt82DGemm16x16Inj");
     e_i82d_32_inj   = need_k("EsimdInt82DGemm32x16Inj");
+    e_hc_inj_f16        = need_k("EsimdHcInjF16");
+    e_i82d_32_hcdown    = need_k("EsimdInt82DGemm32x16HcDown");
+    e_i82d_32_hcdown_l2c = need_k("EsimdInt82DGemm32x16HcDownL2C");
     e_gr_up_i82d    = need_k("EsimdGrUpMixInt82D8x16Batched");
     e_gr_up_i82d_16 = need_k("EsimdGrUpMixInt82D16x16Batched");
     e_gr_up_i82d_32 = need_k("EsimdGrUpMixInt82D32x16Batched");
-    e_gr_up_i82d_8_sp4  = need_k("EsimdGrUpMixInt82D8x16Split4");
-    e_gr_up_i82d_16_sp4 = need_k("EsimdGrUpMixInt82D16x16Split4");
-    e_gr_up_i82d_32_sp4 = need_k("EsimdGrUpMixInt82D32x16Split4");
+    e_gr_up_i82d_8_sp4      = need_k("EsimdGrUpMixInt82D8x16Split4");
+    e_gr_up_i82d_16_sp4     = need_k("EsimdGrUpMixInt82D16x16Split4");
+    e_gr_up_i82d_32_sp4     = need_k("EsimdGrUpMixInt82D32x16Split4");
+    e_gr_up_i82d_32_sp4_l2c = need_k("EsimdGrUpMixInt82D32x16Split4L2C");
     e_lm_i8_8       = need_k("EsimdLmHeadI8G128Topk8x16");
     e_lm_i8_16      = need_k("EsimdLmHeadI8G128Topk16x16");
     e_lm_i8_32      = need_k("EsimdLmHeadI8G128Topk32x16");
@@ -3044,7 +3061,7 @@ struct Qwen4Engine {
       dispatch_esimd(e_i82d_8, (uint32_t)((N_dim / 16) * P), plx, a, 9, flush_after);
     } else if (use_i8_32x32 && M > 16 && (N_dim % 32) == 0 && !force_nt1 && (N_dim >= 2048 || M >= 64)) {
       uint32_t gx = (uint32_t)((N_dim / 32) * ((M + 31) / 32) * P);
-      dispatch_esimd(e_i82d_32x32, gx, plx, a, 9, flush_after);
+      dispatch_esimd((M > 32) ? e_i82d_32x32_l2c : e_i82d_32x32, gx, plx, a, 9, flush_after);
     } else if (use_i8_16x32 && M <= 16 && (N_dim % 32) == 0 && !force_nt1 && N_dim >= 2048) {
       uint32_t gx = (uint32_t)((N_dim / 32) * ((M + 15) / 16) * P);
       dispatch_esimd(e_i82d_16x32, gx, plx, a, 9, flush_after);
@@ -3053,7 +3070,7 @@ struct Qwen4Engine {
       dispatch_esimd(e_i82d_16, gx, plx, a, 9, flush_after);
     } else {
       uint32_t gx = (uint32_t)((N_dim / 16) * ((M + 31) / 32) * P);
-      dispatch_esimd(e_i82d_32, gx, plx, a, 9, flush_after);
+      dispatch_esimd((M > 32) ? e_i82d_32_l2c : e_i82d_32, gx, plx, a, 9, flush_after);
     }
   }
 
@@ -3590,6 +3607,19 @@ struct Qwen4Engine {
       } else if (override_hc_mb == 16 || (override_hc_mb == 0 && M <= 16)) {
         uint32_t gxd = (uint32_t)(((HC_R / 16) + (G.inject ? 1 : 0)) * ((M + 15) / 16) * Ps);
         dispatch_esimd(e_i82d_16_inj, gxd, hclx, ad, 12, 1);
+      } else if (use_hc_split_inj && M > 16) {
+        const B70Kernel *k_hcd = (M <= 32) ? e_i82d_32_hcdown : e_i82d_32_hcdown_l2c;
+        uint64_t ad_p[9] = {G.down.q8, G.down.sc, d_normed_q8, d_normed_xsc,
+                            d_part_dense, (uint64_t)M, (uint64_t)HC_DIM, (uint64_t)HC_R, (uint64_t)Ps};
+        uint32_t gxd = (uint32_t)((HC_R / 16) * ((M + 31) / 32) * Ps);
+        if (G.inject) {
+          dispatch_esimd(k_hcd, gxd, hclx, ad_p, 9, 0);
+          uint64_t ai[6] = {G.inject, d_normed_f16, part_inj, (uint64_t)M, (uint64_t)HC_DIM, (uint64_t)Ps};
+          uint32_t gxi = (uint32_t)(((M + 7) / 8) * Ps);
+          dispatch_esimd(e_hc_inj_f16, gxi, hclx, ai, 6, 1);
+        } else {
+          dispatch_esimd(k_hcd, gxd, hclx, ad_p, 9, 1);
+        }
       } else {
         uint32_t gxd = (uint32_t)(((HC_R / 16) + (G.inject ? 1 : 0)) * ((M + 31) / 32) * Ps);
         dispatch_esimd(e_i82d_32_inj, gxd, hclx, ad, 12, 1);
@@ -3618,7 +3648,7 @@ struct Qwen4Engine {
           dispatch_esimd(e_gr_up_i82d_16_sp4, gxu, hclx, au, 7, 1);
         } else {
           uint32_t gxu = (uint32_t)(512 * ((M + 31) / 32));
-          dispatch_esimd(e_gr_up_i82d_32_sp4, gxu, hclx, au, 7, 1);
+          dispatch_esimd((M <= 32) ? e_gr_up_i82d_32_sp4 : e_gr_up_i82d_32_sp4_l2c, gxu, hclx, au, 7, 1);
         }
         const bool do_fused_i8 = (quant_i8_out && mixed_va == d_x_mixed && M <= 64 &&
                                   (use_hc_split4 == 1 || (use_hc_split4 == 3 && M >= 16)));
@@ -4351,7 +4381,8 @@ struct Qwen4Engine {
         }
         // Wave 2: sh_gate || sh_up || router_topk -> Barrier 2
         int pi_sh = pick_i8_dense_p(M, H_DIM, FF_DIM, 1);
-        const bool do_rt_1p = (use_rt_1pass && use_esimd_rt_pack && M <= 8 && (mb_max == 4 || mb_max == 8));
+        const int rt_1p_max_m = (use_rt_1pass >= 2) ? 32 : (use_rt_1pass == 1 ? 8 : 0);
+        const bool do_rt_1p = (use_rt_1pass && use_esimd_rt_pack && M <= rt_1p_max_m && (mb_max == 4 || mb_max == 8));
         emit_i8_dense_raw(L.sh_gate.i8, M, H_DIM, FF_DIM, pi_sh, (pi_sh > 1) ? d_part_dense : d_sh_g, 0);
         emit_i8_dense_raw(L.sh_up.i8,   M, H_DIM, FF_DIM, pi_sh, (pi_sh > 1) ? (d_part_dense + (16ULL << 20)) : d_sh_u, 0);
         if (xmx_rt) {
@@ -4373,9 +4404,10 @@ struct Qwen4Engine {
             emit_sh_swiglu(sh_mp, 0);
           }
           {
+            const B70Kernel *k_rt_1p = (M <= 8) ? e_rt_pack_1p64 : ((M <= 16) ? e_rt_pack_1p128 : e_rt_pack_1p256);
             uint64_t apk[10] = {d_rt_eids, d_rt_ws, d_grp_eid, d_grp_toks, d_grp_ws, d_grp_cnt,
                                 d_n_grps, d_tok_slots, (uint64_t)M, (uint64_t)mb_max};
-            dispatch_esimd(e_rt_pack_1p64, 1u, 1u, apk, 10, 1);
+            dispatch_esimd(k_rt_1p, 1u, 1u, apk, 10, 1);
           }
           // Wave 4: (sh_swiglu if pi_sh>1; else sh_down_gemm if ovl==1||4) || hadg_dual -> Barrier 4
           if (pi_sh > 1) emit_sh_swiglu(sh_mp, 0);
@@ -4864,20 +4896,21 @@ struct Qwen4Engine {
       const bool force_df2_nt1 = (M <= 64) && (
           ((use_i8_nt1_mask & 4) && N_dim == 2048) ||
           ((use_i8_nt1_mask & 8) && N_dim >= 4096));
+      const bool w_uc = (M <= 32) && ((use_df2_w_uc == 1) || (use_df2_w_uc == 2 && (N_dim >= 2048 || K_dim >= 4096)));
       if (M <= 8) {
-        dispatch_esimd(e_i82d_8_l2c, (uint32_t)((N_dim / 16) * P), dplx, a, 9, flush);
+        dispatch_esimd(w_uc ? e_i82d_8 : e_i82d_8_l2c, (uint32_t)((N_dim / 16) * P), dplx, a, 9, flush);
       } else if (use_i8_32x32 && M > 16 && (N_dim % 32) == 0 && !force_df2_nt1 && (N_dim >= 2048 || M >= 64)) {
         uint32_t gx = (uint32_t)((N_dim / 32) * ((M + 31) / 32) * P);
-        dispatch_esimd(e_i82d_32x32_l2c, gx, dplx, a, 9, flush);
+        dispatch_esimd(w_uc ? e_i82d_32x32 : e_i82d_32x32_l2c, gx, dplx, a, 9, flush);
       } else if (use_i8_16x32 && M <= 16 && (N_dim % 32) == 0 && !force_df2_nt1 && N_dim >= 2048) {
         uint32_t gx = (uint32_t)((N_dim / 32) * ((M + 15) / 16) * P);
-        dispatch_esimd(e_i82d_16x32_l2c, gx, dplx, a, 9, flush);
+        dispatch_esimd(w_uc ? e_i82d_16x32 : e_i82d_16x32_l2c, gx, dplx, a, 9, flush);
       } else if (M <= 16) {
         uint32_t gx = (uint32_t)((N_dim / 16) * ((M + 15) / 16) * P);
-        dispatch_esimd(e_i82d_16_l2c, gx, dplx, a, 9, flush);
+        dispatch_esimd(w_uc ? e_i82d_16 : e_i82d_16_l2c, gx, dplx, a, 9, flush);
       } else {
         uint32_t gx = (uint32_t)((N_dim / 16) * ((M + 31) / 32) * P);
-        dispatch_esimd(e_i82d_32_l2c, gx, dplx, a, 9, flush);
+        dispatch_esimd(w_uc ? e_i82d_32 : e_i82d_32_l2c, gx, dplx, a, 9, flush);
       }
       return;
     }
@@ -5064,7 +5097,7 @@ struct Qwen4Engine {
     }
     const uint64_t swa_po = d_part_dense + (48ULL << 20);
     const uint64_t swa_ml = d_part_dense + (56ULL << 20);
-    const int swa_pkv = (M >= 16) ? df2_swa_pkv : 4;
+    const int swa_pkv = (M >= 16) ? df2_swa_pkv : df2_swa_pkv_solo;
     const bool do_fuse_fin = (use_df2_fuse_fin && use_q8_df2 == 2 && fuse_hi && p_dn > 1 &&
                               use_lm_mode >= 2 && use_lm_mode != 4 && lm_q4.q8 != 0);
     for (int l = 0; l < DF2_LAYERS; ++l) {
@@ -5114,9 +5147,12 @@ struct Qwen4Engine {
         }
       }
       {
+        const B70Kernel *k_swam = (use_df2_swa_gqa == 4) ? k_df2_swa_gqa4_mblk
+                                : ((use_df2_swa_gqa == 2) ? k_df2_swa_gqa2_mblk : k_df2_swa_mblk);
+        uint32_t swa_gx = (use_df2_swa_gqa == 4) ? 4u : ((use_df2_swa_gqa == 2) ? 8u : 16u);
         uint64_t asw[11] = {d_df2_q, DL.k_ring, DL.v_ring, d_df2_bk, d_df2_bv, swa_po, swa_ml,
                             d_slot_arr, d_pos_arr, (uint64_t)B, (uint64_t)swa_pkv};
-        b70_batch_dispatch(b70, k_df2_swa_mblk, 16, (uint32_t)M, (uint32_t)swa_pkv, 32, 1, 1, asw, 11, 1);
+        b70_batch_dispatch(b70, k_swam, swa_gx, (uint32_t)M, (uint32_t)swa_pkv, 32, 1, 1, asw, 11, 1);
         emit_df2_swac(swa_po, swa_ml, d_df2_ao, M, swa_pkv);
         uint64_t o_dst = (p_q == 1) ? d_df2_q : d_part_dense;
         emit_df2_f16(DL.o_proj, d_df2_ao, o_dst, M, H_DIM, H_DIM, p_q, 1, true);
@@ -5285,9 +5321,13 @@ struct Qwen4Engine {
       }
       // 4. Causal SWA-2048 Split-KV Attention + O_proj + Conv+Res+PostLN!
       {
-        uint64_t asw[9] = {d_df2_q, DL.k_ring, DL.v_ring, d_df2_bk, d_df2_bv, swa_po, swa_ml, d_df2_pos, 4ULL};
-        b70_batch_dispatch(b70, k_df2_swa, 16, DF2_BLK, 4, 32, 1, 1, asw, 9, 1);
-        emit_df2_swac(swa_po, swa_ml, d_df2_ao, DF2_BLK, 4);
+        const int swa_pkv = df2_swa_pkv_solo;
+        const B70Kernel *k_swas = (use_df2_swa_gqa == 4) ? k_df2_swa_gqa4
+                                : ((use_df2_swa_gqa == 2) ? k_df2_swa_gqa2 : k_df2_swa);
+        uint32_t swa_gx = (use_df2_swa_gqa == 4) ? 4u : ((use_df2_swa_gqa == 2) ? 8u : 16u);
+        uint64_t asw[9] = {d_df2_q, DL.k_ring, DL.v_ring, d_df2_bk, d_df2_bv, swa_po, swa_ml, d_df2_pos, (uint64_t)swa_pkv};
+        b70_batch_dispatch(b70, k_swas, swa_gx, DF2_BLK, (uint32_t)swa_pkv, 32, 1, 1, asw, 9, 1);
+        emit_df2_swac(swa_po, swa_ml, d_df2_ao, DF2_BLK, swa_pkv);
         uint64_t o_dst = (p_q == 1) ? d_df2_q : d_part_dense;
         emit_df2_f16(DL.o_proj, d_df2_ao, o_dst, DF2_BLK, H_DIM, H_DIM, p_q, 1, true);
         emit_gdn_commits(1);
@@ -7638,6 +7678,193 @@ struct Qwen4Engine {
               40.0 * (t_shgu + t_hadg + t_gu + t_swg + t_dn + t_cmb),
               30.0 * t_gdn_qkv, 30.0 * t_gdn_delta, 30.0 * t_gdn_out, t_df2_init);
     }
+
+    if (getenv("QW4_PROFILE_72")) {
+      // Climb 72: True Cold-DRAM per-kernel profiler cycling ALL 40 real layers!
+      auto time_batch = [&](auto &&fn) -> double {
+        b70_batch_begin(b70); fn(); b70_batch_submit(b70, 30.0); // warmup
+        double best = 1e9;
+        for (int r = 0; r < 3; ++r) {
+          b70_batch_begin(b70); fn();
+          double ms = b70_batch_submit(b70, 30.0);
+          if (ms < best) best = ms;
+        }
+        return best;
+      };
+      int mc = (M == 8) ? 0 : ((M == 16) ? 2 : ((M == 24) ? 4 : 8));
+      int mb = (M == 8) ? 8 : ((M == 16) ? 8 : ((M == 24) ? 6 : 4));
+      if (mc > 0) {
+        int32_t sl8[8] = {0,1,2,3,4,5,6,7}, po8[8], kb8[8];
+        for (int i = 0; i < 8; ++i) { po8[i] = pos_sim; kb8[i] = i * (max_ctx / 8); }
+        b70_h2d_fast(b70, d_slot_arr, sl8, 32);
+        b70_h2d_fast(b70, d_pos_arr, po8, 32);
+        b70_h2d_fast(b70, d_kv_base_arr, kb8, 32);
+      }
+      // Realistic router top-8 distribution (matching live ~48..148 active experts)
+      std::vector<float> rlg((size_t)M * N_EXPERT, 0.0f);
+      uint64_t rng = 0x123456789ABCDEFULL;
+      for (int m = 0; m < M; ++m) for (int e = 0; e < N_EXPERT; ++e) {
+        rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+        rlg[(size_t)m * N_EXPERT + e] = (float)(rng & 0xFFFFu) * (1.0f / 65536.0f);
+      }
+      b70_h2d_fast(b70, d_router_lg, rlg.data(), rlg.size() * 4ULL);
+      int mb_max = (M <= 6) ? 4 : 8;
+      int max_G = std::min(M * TOPK, std::min(MAX_GRPS_PF, N_EXPERT + (M * TOPK) / mb_max + 16));
+      b70_batch_begin(b70);
+      uint64_t arp0[4] = {d_router_lg, d_rt_eids, d_rt_ws, (uint64_t)M};
+      b70_batch_dispatch(b70, k_rt_par, 1, (uint32_t)M, 1, 32, 1, 1, arp0, 4, 1);
+      const B70Kernel *k_r1p = (M <= 8) ? e_rt_pack_1p64 : ((M <= 16) ? e_rt_pack_1p128 : e_rt_pack_1p256);
+      uint64_t apk0[10] = {d_rt_eids, d_rt_ws, d_grp_eid, d_grp_toks, d_grp_ws, d_grp_cnt, d_n_grps, d_tok_slots, (uint64_t)M, (uint64_t)mb_max};
+      dispatch_esimd(k_r1p, 1u, 1u, apk0, 10, 1);
+      b70_batch_submit(b70, 10.0);
+      uint32_t ng_val = 0; b70_d2h_fast(b70, d_n_grps, &ng_val, 4);
+
+      // 1. 80x HC sub-kernels (all 40 attn + 40 mlp sites -> TRUE cold DRAM!)
+      int Ps = (M <= 8) ? 16 : 32;
+      uint32_t hclx = 4u;
+      const B70Kernel *k_inj = (M <= 8) ? e_i82d_8_inj : ((M <= 16) ? e_i82d_16_inj : e_i82d_32_inj);
+      const B70Kernel *k_up4 = (M <= 8) ? e_gr_up_i82d_8_sp4 : ((M <= 16) ? e_gr_up_i82d_16_sp4 : e_gr_up_i82d_32_sp4);
+      const B70Kernel *k_upb = (M <= 8) ? e_gr_up_i82d : ((M <= 16) ? e_gr_up_i82d_16 : e_gr_up_i82d_32);
+      uint64_t part_inj = d_part_dense + (32ULL << 20);
+      uint64_t t256_xsc = d_hc_t256 + (256ULL << 10);
+      auto for80 = [&](auto &&f) { for (int l = 0; l < 40; ++l) { f(layers[l].attn_hc); f(layers[l].mlp_hc); } };
+
+      double t_hc_apnorm = time_batch([&]() { for80([&](const GrSiteVA &G) {
+        uint64_t an[7] = {d_streams, d_y_sub, d_hc_post, G.hc_norm, d_normed_f16, d_normed_q8, d_normed_xsc};
+        b70_batch_dispatch(b70, k_gr_ap_norm_i8s, HC_M, (uint32_t)M, 1, 32, 1, 1, an, 7, 1);
+      }); });
+      double t_hc_down_inj = time_batch([&]() { for80([&](const GrSiteVA &G) {
+        uint64_t ad[12] = {G.down.q8, G.down.sc, G.inject, d_normed_q8, d_normed_xsc, d_normed_f16,
+                           d_part_dense, part_inj, (uint64_t)M, (uint64_t)HC_DIM, (uint64_t)HC_R, (uint64_t)Ps};
+        dispatch_esimd(k_inj, (uint32_t)(17 * Ps), hclx, ad, 12, 1);
+      }); });
+      double t_hc_down_noinj = time_batch([&]() { for80([&](const GrSiteVA &G) {
+        uint64_t ad[12] = {G.down.q8, G.down.sc, 0ULL, d_normed_q8, d_normed_xsc, d_normed_f16,
+                           d_part_dense, part_inj, (uint64_t)M, (uint64_t)HC_DIM, (uint64_t)HC_R, (uint64_t)Ps};
+        dispatch_esimd(k_inj, (uint32_t)(16 * Ps), hclx, ad, 12, 1);
+      }); });
+      double t_hc_red = time_batch([&]() { for80([&](const GrSiteVA &G) {
+        uint64_t ar[8] = {d_part_dense, part_inj, d_hc_t256, t256_xsc, d_hc_post, (uint64_t)M, (uint64_t)Ps, f32_u64(0.25f)};
+        b70_batch_dispatch(b70, k_gr_red_i8_inj, 1, (uint32_t)M, 1, 32, 1, 1, ar, 8, 1);
+      }); });
+      double t_hc_up4 = time_batch([&]() { for80([&](const GrSiteVA &G) {
+        uint64_t au[7] = {G.up.q8, G.up.sc, d_hc_t256, t256_xsc, d_normed_f16, d_part_dense, (uint64_t)M};
+        dispatch_esimd(k_up4, 512u, hclx, au, 7, 1);
+      }); });
+      double t_hc_up4_red = time_batch([&]() { for80([&](const GrSiteVA &G) {
+        uint64_t ar4[3] = {d_part_dense, d_x_mixed, d_head_am};
+        b70_batch_dispatch(b70, k_gr_up_sp4_red_am16, 16, (uint32_t)M, 1, 32, 1, 1, ar4, 3, 1);
+      }); });
+      double t_hc_up_1k = time_batch([&]() { for80([&](const GrSiteVA &G) {
+        uint64_t au[8] = {G.up.q8, G.up.sc, d_hc_t256, t256_xsc, d_normed_f16, d_x_mixed, d_head_am, (uint64_t)M};
+        dispatch_esimd(k_upb, 128u, hclx, au, 8, 1);
+      }); });
+      double t_hc_q128 = time_batch([&]() { for80([&](const GrSiteVA &) {
+        uint64_t aq[6] = {d_x_mixed, d_head_am, d_normed_q8, d_normed_xsc, (uint64_t)H_DIM, 16ULL};
+        b70_batch_dispatch(b70, k_quant_i8_am128, H_DIM / 128, (uint32_t)M, 1, 32, 1, 1, aq, 6, 1);
+      }); });
+
+      // 2. 30x GDN sub-kernels (all 30 real GDN layers!)
+      auto for30g = [&](auto &&f) { for (int l = 0; l < 40; ++l) if (l % 4 != 3) f(layers[l].gdn); };
+      int eff_gdn_lx = (M == 16 || M >= 32) ? 1 : 4;
+      uint32_t glx = (uint32_t)eff_gdn_lx;
+      double t_gdn_qkvz = time_batch([&]() { for30g([&](const GdnVA &G) {
+        int piq = pick_i8_dense_p(M, H_DIM, GDN_QKV, 1);
+        int piz = pick_i8_dense_p(M, H_DIM, GDN_V, 1);
+        emit_i8_dense_raw(G.in_qkv.i8, M, H_DIM, GDN_QKV, piq, (piq > 1) ? d_part_dense : d_gdn_qkv_raw, 0);
+        emit_i8_dense_raw(G.in_z.i8,   M, H_DIM, GDN_V,   piz, (piz > 1) ? (d_part_dense + (16ULL << 20)) : d_gdn_z, 1);
+      }); });
+      double t_gdn_ab = time_batch([&]() { for30g([&](const GdnVA &G) {
+        emit_f16_mat(G.in_a, d_x_mixed, d_gdn_a, M, H_DIM, GDN_VH, 1.0f, 0, 0);
+        emit_f16_mat(G.in_b, d_x_mixed, d_gdn_b, M, H_DIM, GDN_VH, 1.0f, 0, 1);
+      }); });
+      double t_gdn_conv = time_batch([&]() { for30g([&](const GdnVA &G) {
+        if (mc > 0) {
+          uint64_t ac[12] = {d_gdn_qkv_raw, G.conv_pool, G.conv1d, d_gdn_qkv_c, d_gdn_b, d_gdn_a, d_gdn_b, d_gdn_a, G.dt_bias, G.A_log, d_slot_arr, (uint64_t)mb};
+          b70_batch_dispatch(b70, k_gdn_cmblk_pn_par, 65, (uint32_t)M, 1, 32, 1, 1, ac, 12, 1);
+        } else {
+          uint64_t ac[10] = {d_gdn_qkv_raw, G.conv_pool, G.conv1d, d_gdn_qkv_c, d_gdn_b, d_gdn_a, d_gdn_b, d_gdn_a, G.dt_bias, G.A_log};
+          b70_batch_dispatch(b70, k_gdn_conv_pn_par, 65, (uint32_t)M, 1, 32, 1, 1, ac, 10, 1);
+        }
+      }); });
+      double t_gdn_delta = time_batch([&]() { for30g([&](const GdnVA &G) {
+        if (mc > 0) {
+          uint64_t ad[8] = {d_gdn_qkv_c, d_gdn_b, d_gdn_a, G.S_pool, d_gdn_out, d_slot_arr, (uint64_t)mc, (uint64_t)mb};
+          b70_batch_dispatch(b70, e_gdn_mblk4_bf16, (uint32_t)(GDN_VH * 32 * mc) / glx, 1, 1, glx, 1, 1, ad, 8, 1);
+        } else {
+          uint64_t ad[7] = {d_gdn_qkv_c, d_gdn_b, d_gdn_a, G.S_pool, d_gdn_out, (uint64_t)M, 0ULL};
+          b70_batch_dispatch(b70, e_gdn_pf4_bf16, (uint32_t)(GDN_VH * 32) / glx, 1, 1, glx, 1, 1, ad, 7, 1);
+        }
+      }); });
+      double t_gdn_norm = time_batch([&]() { for30g([&](const GdnVA &G) {
+        uint64_t an[5] = {d_gdn_out, d_gdn_z, G.norm, d_attn_of16, d_head_am};
+        b70_batch_dispatch(b70, k_gdn_norm_f16_am, GDN_VH, (uint32_t)M, 1, 32, 1, 1, an, 5, 1);
+      }); });
+      double t_gdn_q4k = time_batch([&]() { for30g([&](const GdnVA &) {
+        uint64_t aq[6] = {d_attn_of16, d_head_am, d_normed_q8, d_normed_xsc, (uint64_t)GDN_V, (uint64_t)GDN_VH};
+        b70_batch_dispatch(b70, k_quant_i8_am128, GDN_V / 128, (uint32_t)M, 1, 32, 1, 1, aq, 6, 1);
+      }); });
+      double t_gdn_out = time_batch([&]() { for30g([&](const GdnVA &G) {
+        int pi = pick_i8_dense_p(M, GDN_V, H_DIM, 1);
+        emit_i8_dense_raw(G.out_proj.i8, M, GDN_V, H_DIM, pi, (pi > 1) ? d_part_dense : d_y_sub, 1);
+      }); });
+
+      // 3. 40x MoE sub-kernels (all 40 real MoE layers!)
+      int p_gu = (M <= 8) ? P_ver_moe_gu : 2;
+      int p_dn = (M <= 8) ? P_ver_moe_dn : 2;
+      uint32_t gu_lx = (M <= 8) ? 4u : 8u;
+      uint32_t dn_lx = (M <= 8) ? (uint32_t)moe_dn_lx : 8u;
+      double t_moe_shgu = time_batch([&]() { for (int l = 0; l < 40; ++l) {
+        int pi = pick_i8_dense_p(M, H_DIM, FF_DIM, 1);
+        emit_i8_dense_raw(layers[l].sh_gate.i8, M, H_DIM, FF_DIM, pi, (pi > 1) ? d_part_dense : d_sh_g, 0);
+        emit_i8_dense_raw(layers[l].sh_up.i8,   M, H_DIM, FF_DIM, pi, (pi > 1) ? (d_part_dense + (16ULL << 20)) : d_sh_u, 1);
+      } });
+      double t_moe_shdn = time_batch([&]() { for (int l = 0; l < 40; ++l) {
+        int pi = pick_i8_dense_p(M, FF_DIM, H_DIM, 1);
+        emit_i8_dense_raw(layers[l].sh_down.i8, M, FF_DIM, H_DIM, pi, (pi > 1) ? d_part_dense : d_y_shared, 1);
+      } });
+      double t_moe_rt1p = time_batch([&]() { for (int l = 0; l < 40; ++l) {
+        uint64_t apk[10] = {d_rt_eids, d_rt_ws, d_grp_eid, d_grp_toks, d_grp_ws, d_grp_cnt, d_n_grps, d_tok_slots, (uint64_t)M, (uint64_t)mb_max};
+        dispatch_esimd(k_r1p, 1u, 1u, apk, 10, 1);
+      } });
+      double t_moe_hadg = time_batch([&]() { for (int l = 0; l < 40; ++l) {
+        uint64_t ahd[9] = {d_x_mixed, layers[l].exp_pool, d_grp_eid, d_grp_toks, d_grp_cnt, d_xh_gu, d_n_grps, 0ULL, (uint64_t)mb_max};
+        dispatch_esimd(e_moe_hadg_dual, (uint32_t)(16 * max_G), 4u, ahd, 9, 1);
+      } });
+      double t_moe_kgu = time_batch([&]() { for (int l = 0; l < 40; ++l) {
+        uint64_t agu[8] = {d_xh_gu, layers[l].exp_pool, d_grp_eid, d_grp_cnt, d_part_gu, d_n_grps, 0ULL, (uint64_t)p_gu};
+        uint32_t tot = (uint32_t)(8 * 2 * p_gu * max_G);
+        b70_batch_dispatch(b70, e_moe_gu8_nt4, tot / gu_lx, 1, 1, gu_lx, 1, 1, agu, 8, 1);
+      } });
+      double t_moe_swg = time_batch([&]() { for (int l = 0; l < 40; ++l) {
+        uint64_t asw[9] = {d_part_gu, layers[l].exp_pool, d_grp_eid, d_grp_cnt, d_xh_d, d_n_grps, 0ULL, (uint64_t)p_gu, (uint64_t)mb_max};
+        dispatch_esimd(e_moe_swg, (uint32_t)(4 * max_G), 4u, asw, 9, 1);
+      } });
+      double t_moe_kdn = time_batch([&]() { for (int l = 0; l < 40; ++l) {
+        uint64_t adn[8] = {d_xh_d, layers[l].exp_pool, d_grp_eid, d_grp_cnt, d_part_d, d_n_grps, 0ULL, (uint64_t)p_dn};
+        uint32_t tot = (uint32_t)(32 * p_dn * max_G);
+        b70_batch_dispatch(b70, e_moe_dn8_nt4, tot / dn_lx, 1, 1, dn_lx, 1, 1, adn, 8, 1);
+      } });
+      double t_moe_cmb = time_batch([&]() { for (int l = 0; l < 40; ++l) {
+        uint64_t acm[11] = {d_part_d, layers[l].exp_pool, d_grp_eid, d_tok_slots, d_grp_ws,
+                            d_y_shared, d_sh_gate, d_streams, d_hc_post, (uint64_t)p_dn, (uint64_t)mb_max};
+        dispatch_esimd(e_moe_cmbg, (uint32_t)(16 * M), 4u, acm, 11, 1);
+      } });
+
+      fprintf(stderr,
+              "\n[PROF72 M=%2d ng=%3u] COLD-DRAM 40-LAYER SUB-KERNEL BREAKDOWN (ms/round):\n"
+              "  80*HC : ap_norm=%.2f | down_inj=%.2f (no_inj=%.2f, straggler=%.2f!) | red_i8=%.2f | up4=%.2f + up4_red=%.2f (vs 1k=%.2f) | q128=%.2f | SUM=%.2f\n"
+              "  30*GDN: ab=%.2f | qkv+z=%.2f | conv=%.2f | delta=%.2f | norm=%.2f | q4k=%.2f | out=%.2f | SUM=%.2f\n"
+              "  40*MoE: sh_gu=%.2f | sh_dn=%.2f | rt1p=%.2f | hadg=%.2f | kgu=%.2f | swg=%.2f | kdn=%.2f | cmb=%.2f | SUM_crit=%.2f\n",
+              M, ng_val,
+              t_hc_apnorm, t_hc_down_inj, t_hc_down_noinj, t_hc_down_inj - t_hc_down_noinj,
+              t_hc_red, t_hc_up4, t_hc_up4_red, t_hc_up_1k, t_hc_q128,
+              t_hc_apnorm + t_hc_down_inj + t_hc_red + t_hc_up4 + t_hc_up4_red + t_hc_q128,
+              t_gdn_ab, t_gdn_qkvz, t_gdn_conv, t_gdn_delta, t_gdn_norm, t_gdn_q4k, t_gdn_out,
+              t_gdn_ab + t_gdn_qkvz + t_gdn_conv + t_gdn_delta + t_gdn_norm + t_gdn_q4k + t_gdn_out,
+              t_moe_shgu, t_moe_shdn, t_moe_rt1p, t_moe_hadg, t_moe_kgu, t_moe_swg, t_moe_kdn, t_moe_cmb,
+              t_moe_shgu + t_moe_rt1p + t_moe_hadg + t_moe_kgu + t_moe_swg + t_moe_kdn + t_moe_cmb);
+    }
   }
 
   // Climb 12B: Complete Zero-USB-overhead deep component + lx + mb profiler for M=16 (C4) and M=32 (C8)!
@@ -8628,7 +8855,9 @@ int qw4_set_opt(void *handle, const char *key, int val) {
   if (!strcmp(key, "hc_split4"))     { e->use_hc_split4 = val; return 0; }
   if (!strcmp(key, "i8_nt1_mask"))   { e->use_i8_nt1_mask = val; return 0; }
   if (!strcmp(key, "q4_topk"))       { e->use_q4_topk = val; return 0; }
-  if (!strcmp(key, "df2_swa_pkv"))   { e->df2_swa_pkv = val; return 0; }
+  if (!strcmp(key, "df2_swa_pkv"))      { e->df2_swa_pkv = val; return 0; }
+  if (!strcmp(key, "df2_swa_pkv_solo")) { e->df2_swa_pkv_solo = val; return 0; }
+  if (!strcmp(key, "df2_swa_gqa"))      { e->use_df2_swa_gqa = val; return 0; }
   if (!strcmp(key, "i8_plx"))        { e->override_i8_plx = val; return 0; }
   if (!strcmp(key, "hc_lx"))         { e->override_hc_lx = val; return 0; }
   if (!strcmp(key, "df2_pq"))        { e->override_df2_pq = val; return 0; }
@@ -8637,6 +8866,14 @@ int qw4_set_opt(void *handle, const char *key, int val) {
   if (!strcmp(key, "df2_pgu"))       { e->override_df2_pgu = val; return 0; }
   if (!strcmp(key, "rt_1pass"))      { e->use_rt_1pass = val; return 0; }
   if (!strcmp(key, "pp4_gdn"))       { e->use_pp4_gdn = val; return 0; }
+  if (!strcmp(key, "hc_split_inj"))  { e->use_hc_split_inj = val; return 0; }
+  if (!strcmp(key, "df2_w_uc"))      { e->use_df2_w_uc = val; return 0; }
+  if (!strcmp(key, "moe_pdn8"))      { e->override_moe_pdn8 = val; return 0; }
+  if (!strcmp(key, "moe_pgu8"))      { e->override_moe_pgu8 = val; return 0; }
+  if (!strcmp(key, "moe_lx8"))       { e->override_moe_lx8 = val; return 0; }
+  if (!strcmp(key, "gdn_cmt_pn"))    { e->use_gdn_cmt_pn = val; return 0; }
+  if (!strcmp(key, "df2_q16"))       { e->use_df2_q16 = val; return 0; }
+  if (!strcmp(key, "df2_plx"))       { e->override_df2_plx = val; return 0; }
   return -2;
 }
 

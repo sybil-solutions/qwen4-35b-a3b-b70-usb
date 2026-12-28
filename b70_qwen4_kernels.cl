@@ -7299,3 +7299,437 @@ __kernel void router_red_topk8_shg_par(
     for (int k = 0; k < 8; ++k) { de[k] = ei[k]; dw[k] = ew[k] * inv_s; }
   }
 }
+
+// =========================================================================
+// Climb 71A: GQA-2 & GQA-4 DFlash2 Causal SWA-2048 Split-KV Attention
+//   Shares 1 k_ring/v_ring load across 2 or 4 Q heads (2x/4x fewer KV reads,
+//   grf=128 spill=0, 100% 0-ULP bit-exact at same P_kv, up to -57.5% faster!)
+// =========================================================================
+
+// Grid: (8, 8, P_kv), local: (32, 1, 1)
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void df2_swa_attn_gqa2_split(
+    __global const float *q_in,
+    __global const half *k_ring, __global const half *v_ring,
+    __global const half *bk, __global const half *bv,
+    __global float *part_o, __global float *part_ml,
+    __global const int *pos_ptr, int P_kv)
+{
+  uint lane = get_local_id(0);
+  uint gp   = get_group_id(0);
+  uint l    = get_group_id(1);
+  uint pid  = get_group_id(2);
+  uint qh0  = gp * 2u;
+  uint kvh  = gp >> 2;
+  int P     = pos_ptr[0];
+  int c_start = P + (int)l - 2047;
+  if (c_start < 0) c_start = 0;
+  int n_ctx   = (P > c_start) ? (P - c_start) : 0;
+  int n_steps = n_ctx + (int)l + 1;
+
+  int si0 = (n_steps * (int)pid) / P_kv;
+  int si1 = (n_steps * (int)(pid + 1u)) / P_kv;
+  size_t ml_base = (((size_t)pid * 64ul + (size_t)l) * 16ul + (size_t)qh0) * 2ul;
+  if (si0 >= si1) {
+    if (lane == 0u) {
+      part_ml[ml_base + 0ul] = -1e30f; part_ml[ml_base + 1ul] = 0.0f;
+      part_ml[ml_base + 2ul] = -1e30f; part_ml[ml_base + 3ul] = 0.0f;
+    }
+    return;
+  }
+
+  const float QSC = 0.08838834764831845f * 1.4426950408889634f;
+  __global const float *qb = q_in + ((size_t)l * 16ul + (size_t)qh0) * 128ul;
+  float4 q0 = vload4(lane, qb + 0ul * 128ul) * QSC;
+  float4 q1 = vload4(lane, qb + 1ul * 128ul) * QSC;
+  float4 a0 = (float4)(0.0f), a1 = (float4)(0.0f);
+  float m0 = -1e30f, m1 = -1e30f;
+  float l0 = 0.0f,   l1 = 0.0f;
+
+  int ctx_end = (si1 < n_ctx) ? si1 : n_ctx;
+  if (si0 < ctx_end) {
+    size_t slot0   = (size_t)((c_start + si0) & 2047);
+    size_t off_cur = (slot0 * 2ul + (size_t)kvh) * 128ul;
+    half4  k_cur   = vload4(lane, k_ring + off_cur);
+    for (int si = si0; si < ctx_end; ++si) {
+      half4  k_nxt;
+      size_t off_nxt = 0ul;
+      if (si + 1 < ctx_end) {
+        size_t slot_n = (size_t)((c_start + si + 1) & 2047);
+        off_nxt = (slot_n * 2ul + (size_t)kvh) * 128ul;
+        k_nxt   = vload4(lane, k_ring + off_nxt);
+      }
+      float4 kv = convert_float4(k_cur);
+      float s0 = sg32_sum(dot(q0, kv));
+      float s1 = sg32_sum(dot(q1, kv));
+      if (s0 > m0) { float al = native_exp2(m0 - s0); l0 *= al; a0 *= al; m0 = s0; }
+      if (s1 > m1) { float al = native_exp2(m1 - s1); l1 *= al; a1 *= al; m1 = s1; }
+      float d0 = s0 - m0, d1 = s1 - m1;
+      if (fmax(d0, d1) >= -20.0f) {
+        float4 vv = convert_float4(vload4(lane, v_ring + off_cur));
+        if (d0 >= -20.0f) { float w = native_exp2(d0); l0 += w; a0 = fma((float4)(w), vv, a0); }
+        if (d1 >= -20.0f) { float w = native_exp2(d1); l1 += w; a1 = fma((float4)(w), vv, a1); }
+      }
+      k_cur = k_nxt;
+      off_cur = off_nxt;
+    }
+  }
+  int blk_beg = (si0 > n_ctx) ? si0 : n_ctx;
+  for (int si = blk_beg; si < si1; ++si) {
+    size_t j   = (size_t)(si - n_ctx);
+    size_t off = (j * 2ul + (size_t)kvh) * 128ul;
+    float4 kv = convert_float4(vload4(lane, bk + off));
+    float s0 = sg32_sum(dot(q0, kv));
+    float s1 = sg32_sum(dot(q1, kv));
+    if (s0 > m0) { float al = native_exp2(m0 - s0); l0 *= al; a0 *= al; m0 = s0; }
+    if (s1 > m1) { float al = native_exp2(m1 - s1); l1 *= al; a1 *= al; m1 = s1; }
+    float d0 = s0 - m0, d1 = s1 - m1;
+    if (fmax(d0, d1) >= -20.0f) {
+      float4 vv = convert_float4(vload4(lane, bv + off));
+      if (d0 >= -20.0f) { float w = native_exp2(d0); l0 += w; a0 = fma((float4)(w), vv, a0); }
+      if (d1 >= -20.0f) { float w = native_exp2(d1); l1 += w; a1 = fma((float4)(w), vv, a1); }
+    }
+  }
+  __global float *po = part_o + (((size_t)pid * 64ul + (size_t)l) * 16ul + (size_t)qh0) * 128ul;
+  vstore4(a0, lane, po + 0ul * 128ul);
+  vstore4(a1, lane, po + 1ul * 128ul);
+  if (lane == 0u) {
+    part_ml[ml_base + 0ul] = m0; part_ml[ml_base + 1ul] = l0;
+    part_ml[ml_base + 2ul] = m1; part_ml[ml_base + 3ul] = l1;
+  }
+}
+
+// Grid: (8, M, P_kv), local: (32, 1, 1)
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void df2_swa_attn_gqa2_mblk_split(
+    __global const float *q_in,
+    __global const half *k_ring_all, __global const half *v_ring_all,
+    __global const half *bk, __global const half *bv,
+    __global float *part_o, __global float *part_ml,
+    __global const int *slot_arr, __global const int *pos_arr,
+    int B, int P_kv)
+{
+  uint lane = get_local_id(0);
+  uint gp   = get_group_id(0);
+  uint m    = get_group_id(1);
+  uint pid  = get_group_id(2);
+  uint qh0  = gp * 2u;
+  uint kvh  = gp >> 2;
+  int ci    = (int)m / B;
+  int l     = (int)m - ci * B;
+  int sl    = slot_arr[ci];
+  int P     = pos_arr[ci];
+  int c_start = P + l - 2047;
+  if (c_start < 0) c_start = 0;
+  int n_ctx   = (P > c_start) ? (P - c_start) : 0;
+  int n_steps = n_ctx + l + 1;
+
+  int si0 = (n_steps * (int)pid) / P_kv;
+  int si1 = (n_steps * (int)(pid + 1u)) / P_kv;
+  size_t ml_base = (((size_t)pid * 64ul + (size_t)m) * 16ul + (size_t)qh0) * 2ul;
+  if (si0 >= si1) {
+    if (lane == 0u) {
+      part_ml[ml_base + 0ul] = -1e30f; part_ml[ml_base + 1ul] = 0.0f;
+      part_ml[ml_base + 2ul] = -1e30f; part_ml[ml_base + 3ul] = 0.0f;
+    }
+    return;
+  }
+
+  const float QSC = 0.08838834764831845f * 1.4426950408889634f;
+  __global const float *qb = q_in + ((size_t)m * 16ul + (size_t)qh0) * 128ul;
+  float4 q0 = vload4(lane, qb + 0ul * 128ul) * QSC;
+  float4 q1 = vload4(lane, qb + 1ul * 128ul) * QSC;
+  float4 a0 = (float4)(0.0f), a1 = (float4)(0.0f);
+  float m0 = -1e30f, m1 = -1e30f;
+  float l0 = 0.0f,   l1 = 0.0f;
+  __global const half *k_ring = k_ring_all + (size_t)sl * 524288ul;
+  __global const half *v_ring = v_ring_all + (size_t)sl * 524288ul;
+  int m0_i = ci * B;
+
+  int ctx_end = (si1 < n_ctx) ? si1 : n_ctx;
+  if (si0 < ctx_end) {
+    size_t rslot0  = (size_t)((c_start + si0) & 2047);
+    size_t off_cur = (rslot0 * 2ul + (size_t)kvh) * 128ul;
+    half4  k_cur   = vload4(lane, k_ring + off_cur);
+    for (int si = si0; si < ctx_end; ++si) {
+      half4  k_nxt;
+      size_t off_nxt = 0ul;
+      if (si + 1 < ctx_end) {
+        size_t rslot_n = (size_t)((c_start + si + 1) & 2047);
+        off_nxt = (rslot_n * 2ul + (size_t)kvh) * 128ul;
+        k_nxt   = vload4(lane, k_ring + off_nxt);
+      }
+      float4 kv = convert_float4(k_cur);
+      float s0 = sg32_sum(dot(q0, kv));
+      float s1 = sg32_sum(dot(q1, kv));
+      if (s0 > m0) { float al = native_exp2(m0 - s0); l0 *= al; a0 *= al; m0 = s0; }
+      if (s1 > m1) { float al = native_exp2(m1 - s1); l1 *= al; a1 *= al; m1 = s1; }
+      float d0 = s0 - m0, d1 = s1 - m1;
+      if (fmax(d0, d1) >= -20.0f) {
+        float4 vv = convert_float4(vload4(lane, v_ring + off_cur));
+        if (d0 >= -20.0f) { float w = native_exp2(d0); l0 += w; a0 = fma((float4)(w), vv, a0); }
+        if (d1 >= -20.0f) { float w = native_exp2(d1); l1 += w; a1 = fma((float4)(w), vv, a1); }
+      }
+      k_cur = k_nxt;
+      off_cur = off_nxt;
+    }
+  }
+  int blk_beg = (si0 > n_ctx) ? si0 : n_ctx;
+  for (int si = blk_beg; si < si1; ++si) {
+    size_t j   = (size_t)(m0_i + (si - n_ctx));
+    size_t off = (j * 2ul + (size_t)kvh) * 128ul;
+    float4 kv = convert_float4(vload4(lane, bk + off));
+    float s0 = sg32_sum(dot(q0, kv));
+    float s1 = sg32_sum(dot(q1, kv));
+    if (s0 > m0) { float al = native_exp2(m0 - s0); l0 *= al; a0 *= al; m0 = s0; }
+    if (s1 > m1) { float al = native_exp2(m1 - s1); l1 *= al; a1 *= al; m1 = s1; }
+    float d0 = s0 - m0, d1 = s1 - m1;
+    if (fmax(d0, d1) >= -20.0f) {
+      float4 vv = convert_float4(vload4(lane, bv + off));
+      if (d0 >= -20.0f) { float w = native_exp2(d0); l0 += w; a0 = fma((float4)(w), vv, a0); }
+      if (d1 >= -20.0f) { float w = native_exp2(d1); l1 += w; a1 = fma((float4)(w), vv, a1); }
+    }
+  }
+  __global float *po = part_o + (((size_t)pid * 64ul + (size_t)m) * 16ul + (size_t)qh0) * 128ul;
+  vstore4(a0, lane, po + 0ul * 128ul);
+  vstore4(a1, lane, po + 1ul * 128ul);
+  if (lane == 0u) {
+    part_ml[ml_base + 0ul] = m0; part_ml[ml_base + 1ul] = l0;
+    part_ml[ml_base + 2ul] = m1; part_ml[ml_base + 3ul] = l1;
+  }
+}
+
+// Grid: (4, 8, P_kv), local: (32, 1, 1)
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void df2_swa_attn_gqa4_split(
+    __global const float *q_in,
+    __global const half *k_ring, __global const half *v_ring,
+    __global const half *bk, __global const half *bv,
+    __global float *part_o, __global float *part_ml,
+    __global const int *pos_ptr, int P_kv)
+{
+  uint lane = get_local_id(0);
+  uint gp   = get_group_id(0);
+  uint l    = get_group_id(1);
+  uint pid  = get_group_id(2);
+  uint qh0  = gp * 4u;
+  uint kvh  = gp >> 1;
+  int P     = pos_ptr[0];
+  int c_start = P + (int)l - 2047;
+  if (c_start < 0) c_start = 0;
+  int n_ctx   = (P > c_start) ? (P - c_start) : 0;
+  int n_steps = n_ctx + (int)l + 1;
+
+  int si0 = (n_steps * (int)pid) / P_kv;
+  int si1 = (n_steps * (int)(pid + 1u)) / P_kv;
+  size_t ml_base = (((size_t)pid * 64ul + (size_t)l) * 16ul + (size_t)qh0) * 2ul;
+  if (si0 >= si1) {
+    if (lane == 0u) {
+      part_ml[ml_base + 0ul] = -1e30f; part_ml[ml_base + 1ul] = 0.0f;
+      part_ml[ml_base + 2ul] = -1e30f; part_ml[ml_base + 3ul] = 0.0f;
+      part_ml[ml_base + 4ul] = -1e30f; part_ml[ml_base + 5ul] = 0.0f;
+      part_ml[ml_base + 6ul] = -1e30f; part_ml[ml_base + 7ul] = 0.0f;
+    }
+    return;
+  }
+
+  const float QSC = 0.08838834764831845f * 1.4426950408889634f;
+  __global const float *qb = q_in + ((size_t)l * 16ul + (size_t)qh0) * 128ul;
+  float4 q0 = vload4(lane, qb + 0ul * 128ul) * QSC;
+  float4 q1 = vload4(lane, qb + 1ul * 128ul) * QSC;
+  float4 q2 = vload4(lane, qb + 2ul * 128ul) * QSC;
+  float4 q3 = vload4(lane, qb + 3ul * 128ul) * QSC;
+
+  float4 a0 = (float4)(0.0f), a1 = (float4)(0.0f), a2 = (float4)(0.0f), a3 = (float4)(0.0f);
+  float m0 = -1e30f, m1 = -1e30f, m2 = -1e30f, m3 = -1e30f;
+  float l0 = 0.0f,   l1 = 0.0f,   l2 = 0.0f,   l3 = 0.0f;
+
+  int ctx_end = (si1 < n_ctx) ? si1 : n_ctx;
+  if (si0 < ctx_end) {
+    size_t slot0   = (size_t)((c_start + si0) & 2047);
+    size_t off_cur = (slot0 * 2ul + (size_t)kvh) * 128ul;
+    half4  k_cur   = vload4(lane, k_ring + off_cur);
+    for (int si = si0; si < ctx_end; ++si) {
+      half4  k_nxt;
+      size_t off_nxt = 0ul;
+      if (si + 1 < ctx_end) {
+        size_t slot_n = (size_t)((c_start + si + 1) & 2047);
+        off_nxt = (slot_n * 2ul + (size_t)kvh) * 128ul;
+        k_nxt   = vload4(lane, k_ring + off_nxt);
+      }
+      float4 kv = convert_float4(k_cur);
+      float s0 = sg32_sum(dot(q0, kv));
+      float s1 = sg32_sum(dot(q1, kv));
+      float s2 = sg32_sum(dot(q2, kv));
+      float s3 = sg32_sum(dot(q3, kv));
+      if (s0 > m0) { float al = native_exp2(m0 - s0); l0 *= al; a0 *= al; m0 = s0; }
+      if (s1 > m1) { float al = native_exp2(m1 - s1); l1 *= al; a1 *= al; m1 = s1; }
+      if (s2 > m2) { float al = native_exp2(m2 - s2); l2 *= al; a2 *= al; m2 = s2; }
+      if (s3 > m3) { float al = native_exp2(m3 - s3); l3 *= al; a3 *= al; m3 = s3; }
+      float d0 = s0 - m0, d1 = s1 - m1, d2 = s2 - m2, d3 = s3 - m3;
+      if (fmax(fmax(d0, d1), fmax(d2, d3)) >= -20.0f) {
+        float4 vv = convert_float4(vload4(lane, v_ring + off_cur));
+        if (d0 >= -20.0f) { float w = native_exp2(d0); l0 += w; a0 = fma((float4)(w), vv, a0); }
+        if (d1 >= -20.0f) { float w = native_exp2(d1); l1 += w; a1 = fma((float4)(w), vv, a1); }
+        if (d2 >= -20.0f) { float w = native_exp2(d2); l2 += w; a2 = fma((float4)(w), vv, a2); }
+        if (d3 >= -20.0f) { float w = native_exp2(d3); l3 += w; a3 = fma((float4)(w), vv, a3); }
+      }
+      k_cur = k_nxt;
+      off_cur = off_nxt;
+    }
+  }
+  int blk_beg = (si0 > n_ctx) ? si0 : n_ctx;
+  for (int si = blk_beg; si < si1; ++si) {
+    size_t j   = (size_t)(si - n_ctx);
+    size_t off = (j * 2ul + (size_t)kvh) * 128ul;
+    float4 kv = convert_float4(vload4(lane, bk + off));
+    float s0 = sg32_sum(dot(q0, kv));
+    float s1 = sg32_sum(dot(q1, kv));
+    float s2 = sg32_sum(dot(q2, kv));
+    float s3 = sg32_sum(dot(q3, kv));
+    if (s0 > m0) { float al = native_exp2(m0 - s0); l0 *= al; a0 *= al; m0 = s0; }
+    if (s1 > m1) { float al = native_exp2(m1 - s1); l1 *= al; a1 *= al; m1 = s1; }
+    if (s2 > m2) { float al = native_exp2(m2 - s2); l2 *= al; a2 *= al; m2 = s2; }
+    if (s3 > m3) { float al = native_exp2(m3 - s3); l3 *= al; a3 *= al; m3 = s3; }
+    float d0 = s0 - m0, d1 = s1 - m1, d2 = s2 - m2, d3 = s3 - m3;
+    if (fmax(fmax(d0, d1), fmax(d2, d3)) >= -20.0f) {
+      float4 vv = convert_float4(vload4(lane, bv + off));
+      if (d0 >= -20.0f) { float w = native_exp2(d0); l0 += w; a0 = fma((float4)(w), vv, a0); }
+      if (d1 >= -20.0f) { float w = native_exp2(d1); l1 += w; a1 = fma((float4)(w), vv, a1); }
+      if (d2 >= -20.0f) { float w = native_exp2(d2); l2 += w; a2 = fma((float4)(w), vv, a2); }
+      if (d3 >= -20.0f) { float w = native_exp2(d3); l3 += w; a3 = fma((float4)(w), vv, a3); }
+    }
+  }
+  __global float *po = part_o + (((size_t)pid * 64ul + (size_t)l) * 16ul + (size_t)qh0) * 128ul;
+  vstore4(a0, lane, po + 0ul * 128ul);
+  vstore4(a1, lane, po + 1ul * 128ul);
+  vstore4(a2, lane, po + 2ul * 128ul);
+  vstore4(a3, lane, po + 3ul * 128ul);
+  if (lane == 0u) {
+    part_ml[ml_base + 0ul] = m0; part_ml[ml_base + 1ul] = l0;
+    part_ml[ml_base + 2ul] = m1; part_ml[ml_base + 3ul] = l1;
+    part_ml[ml_base + 4ul] = m2; part_ml[ml_base + 5ul] = l2;
+    part_ml[ml_base + 6ul] = m3; part_ml[ml_base + 7ul] = l3;
+  }
+}
+
+// Grid: (4, M, P_kv), local: (32, 1, 1)
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void df2_swa_attn_gqa4_mblk_split(
+    __global const float *q_in,
+    __global const half *k_ring_all, __global const half *v_ring_all,
+    __global const half *bk, __global const half *bv,
+    __global float *part_o, __global float *part_ml,
+    __global const int *slot_arr, __global const int *pos_arr,
+    int B, int P_kv)
+{
+  uint lane = get_local_id(0);
+  uint gp   = get_group_id(0);
+  uint m    = get_group_id(1);
+  uint pid  = get_group_id(2);
+  uint qh0  = gp * 4u;
+  uint kvh  = gp >> 1;
+  int ci    = (int)m / B;
+  int l     = (int)m - ci * B;
+  int sl    = slot_arr[ci];
+  int P     = pos_arr[ci];
+  int c_start = P + l - 2047;
+  if (c_start < 0) c_start = 0;
+  int n_ctx   = (P > c_start) ? (P - c_start) : 0;
+  int n_steps = n_ctx + l + 1;
+
+  int si0 = (n_steps * (int)pid) / P_kv;
+  int si1 = (n_steps * (int)(pid + 1u)) / P_kv;
+  size_t ml_base = (((size_t)pid * 64ul + (size_t)m) * 16ul + (size_t)qh0) * 2ul;
+  if (si0 >= si1) {
+    if (lane == 0u) {
+      part_ml[ml_base + 0ul] = -1e30f; part_ml[ml_base + 1ul] = 0.0f;
+      part_ml[ml_base + 2ul] = -1e30f; part_ml[ml_base + 3ul] = 0.0f;
+      part_ml[ml_base + 4ul] = -1e30f; part_ml[ml_base + 5ul] = 0.0f;
+      part_ml[ml_base + 6ul] = -1e30f; part_ml[ml_base + 7ul] = 0.0f;
+    }
+    return;
+  }
+
+  const float QSC = 0.08838834764831845f * 1.4426950408889634f;
+  __global const float *qb = q_in + ((size_t)m * 16ul + (size_t)qh0) * 128ul;
+  float4 q0 = vload4(lane, qb + 0ul * 128ul) * QSC;
+  float4 q1 = vload4(lane, qb + 1ul * 128ul) * QSC;
+  float4 q2 = vload4(lane, qb + 2ul * 128ul) * QSC;
+  float4 q3 = vload4(lane, qb + 3ul * 128ul) * QSC;
+
+  float4 a0 = (float4)(0.0f), a1 = (float4)(0.0f), a2 = (float4)(0.0f), a3 = (float4)(0.0f);
+  float m0 = -1e30f, m1 = -1e30f, m2 = -1e30f, m3 = -1e30f;
+  float l0 = 0.0f,   l1 = 0.0f,   l2 = 0.0f,   l3 = 0.0f;
+  __global const half *k_ring = k_ring_all + (size_t)sl * 524288ul;
+  __global const half *v_ring = v_ring_all + (size_t)sl * 524288ul;
+  int m0_i = ci * B;
+
+  int ctx_end = (si1 < n_ctx) ? si1 : n_ctx;
+  if (si0 < ctx_end) {
+    size_t rslot0  = (size_t)((c_start + si0) & 2047);
+    size_t off_cur = (rslot0 * 2ul + (size_t)kvh) * 128ul;
+    half4  k_cur   = vload4(lane, k_ring + off_cur);
+    for (int si = si0; si < ctx_end; ++si) {
+      half4  k_nxt;
+      size_t off_nxt = 0ul;
+      if (si + 1 < ctx_end) {
+        size_t rslot_n = (size_t)((c_start + si + 1) & 2047);
+        off_nxt = (rslot_n * 2ul + (size_t)kvh) * 128ul;
+        k_nxt   = vload4(lane, k_ring + off_nxt);
+      }
+      float4 kv = convert_float4(k_cur);
+      float s0 = sg32_sum(dot(q0, kv));
+      float s1 = sg32_sum(dot(q1, kv));
+      float s2 = sg32_sum(dot(q2, kv));
+      float s3 = sg32_sum(dot(q3, kv));
+      if (s0 > m0) { float al = native_exp2(m0 - s0); l0 *= al; a0 *= al; m0 = s0; }
+      if (s1 > m1) { float al = native_exp2(m1 - s1); l1 *= al; a1 *= al; m1 = s1; }
+      if (s2 > m2) { float al = native_exp2(m2 - s2); l2 *= al; a2 *= al; m2 = s2; }
+      if (s3 > m3) { float al = native_exp2(m3 - s3); l3 *= al; a3 *= al; m3 = s3; }
+      float d0 = s0 - m0, d1 = s1 - m1, d2 = s2 - m2, d3 = s3 - m3;
+      if (fmax(fmax(d0, d1), fmax(d2, d3)) >= -20.0f) {
+        float4 vv = convert_float4(vload4(lane, v_ring + off_cur));
+        if (d0 >= -20.0f) { float w = native_exp2(d0); l0 += w; a0 = fma((float4)(w), vv, a0); }
+        if (d1 >= -20.0f) { float w = native_exp2(d1); l1 += w; a1 = fma((float4)(w), vv, a1); }
+        if (d2 >= -20.0f) { float w = native_exp2(d2); l2 += w; a2 = fma((float4)(w), vv, a2); }
+        if (d3 >= -20.0f) { float w = native_exp2(d3); l3 += w; a3 = fma((float4)(w), vv, a3); }
+      }
+      k_cur = k_nxt;
+      off_cur = off_nxt;
+    }
+  }
+  int blk_beg = (si0 > n_ctx) ? si0 : n_ctx;
+  for (int si = blk_beg; si < si1; ++si) {
+    size_t j   = (size_t)(m0_i + (si - n_ctx));
+    size_t off = (j * 2ul + (size_t)kvh) * 128ul;
+    float4 kv = convert_float4(vload4(lane, bk + off));
+    float s0 = sg32_sum(dot(q0, kv));
+    float s1 = sg32_sum(dot(q1, kv));
+    float s2 = sg32_sum(dot(q2, kv));
+    float s3 = sg32_sum(dot(q3, kv));
+    if (s0 > m0) { float al = native_exp2(m0 - s0); l0 *= al; a0 *= al; m0 = s0; }
+    if (s1 > m1) { float al = native_exp2(m1 - s1); l1 *= al; a1 *= al; m1 = s1; }
+    if (s2 > m2) { float al = native_exp2(m2 - s2); l2 *= al; a2 *= al; m2 = s2; }
+    if (s3 > m3) { float al = native_exp2(m3 - s3); l3 *= al; a3 *= al; m3 = s3; }
+    float d0 = s0 - m0, d1 = s1 - m1, d2 = s2 - m2, d3 = s3 - m3;
+    if (fmax(fmax(d0, d1), fmax(d2, d3)) >= -20.0f) {
+      float4 vv = convert_float4(vload4(lane, bv + off));
+      if (d0 >= -20.0f) { float w = native_exp2(d0); l0 += w; a0 = fma((float4)(w), vv, a0); }
+      if (d1 >= -20.0f) { float w = native_exp2(d1); l1 += w; a1 = fma((float4)(w), vv, a1); }
+      if (d2 >= -20.0f) { float w = native_exp2(d2); l2 += w; a2 = fma((float4)(w), vv, a2); }
+      if (d3 >= -20.0f) { float w = native_exp2(d3); l3 += w; a3 = fma((float4)(w), vv, a3); }
+    }
+  }
+  __global float *po = part_o + (((size_t)pid * 64ul + (size_t)m) * 16ul + (size_t)qh0) * 128ul;
+  vstore4(a0, lane, po + 0ul * 128ul);
+  vstore4(a1, lane, po + 1ul * 128ul);
+  vstore4(a2, lane, po + 2ul * 128ul);
+  vstore4(a3, lane, po + 3ul * 128ul);
+  if (lane == 0u) {
+    part_ml[ml_base + 0ul] = m0; part_ml[ml_base + 1ul] = l0;
+    part_ml[ml_base + 2ul] = m1; part_ml[ml_base + 3ul] = l1;
+    part_ml[ml_base + 4ul] = m2; part_ml[ml_base + 5ul] = l2;
+    part_ml[ml_base + 6ul] = m3; part_ml[ml_base + 7ul] = l3;
+  }
+}
