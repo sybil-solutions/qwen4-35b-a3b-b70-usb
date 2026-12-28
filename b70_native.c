@@ -209,6 +209,7 @@ struct B70Ctx {
   uint32_t bcs_h2d_last_w[2];
   uint32_t bcs_mega_dw[16384];
   int      force_bcs_stage;   // Sprint 18P: 1 = stage all <=256 KiB batches via BCS0 (zero CCS0 h2d_bank_seq stalls!)
+  int      systolic_mode;     // Climb 75C: 1=legacy DPAS, 2=ALL walkers SystolicModeEnable=1, 3=ALL ESIMD, 4=legacy+HcInj/LmHead, 5=ALL+no-HDC
   char     cur_bb_log[256];
   char     slot_bb_log[NUM_BB_SLOTS][256];
   uint32_t slot_bb_seq_dbg[NUM_BB_SLOTS];
@@ -1215,6 +1216,10 @@ int b70_register_kernel(B70Ctx *c, B70Kernel *k, const void *isa_bytes, size_t i
   return rc;
 }
 
+void b70_set_systolic_mode(B70Ctx *c, int mode) {
+  if (c) c->systolic_mode = mode;
+}
+
 void b70_set_copy_kernel(B70Ctx *c, const B70Kernel *copy_k) {
   c->copy_k = *copy_k;
   c->has_copy_k = 1;
@@ -1401,20 +1406,30 @@ int b70_batch_dispatch(B70Ctx *c, const B70Kernel *k,
   c->last_walker_dw = c->bb_len;
   memset(dw, 0, 40 * 4);
   put_bits(dw, 0, 7, 38);
-  static int systolic_all = -1;
-  if (systolic_all < 0) {
+  if (c->systolic_mode == 0) {
     const char *se = getenv("B70_SYSTOLIC_ALL");
-    systolic_all = (se && se[0] == '0') ? 0 : 1;
+    c->systolic_mode = (se && se[0]) ? atoi(se) : 1;
+    if (c->systolic_mode == 0) c->systolic_mode = -1;
   }
-  if (k->simd == 1 && (strstr(k->name, "Dpas") != NULL || strstr(k->name, "dpas") != NULL ||
+  int sm = c->systolic_mode;
+  int use_sys = 0;
+  if (sm == 2) {
+    use_sys = 1;
+  } else if (sm == 3) {
+    use_sys = (k->simd == 1);
+  } else if (k->simd == 1 && (strstr(k->name, "Dpas") != NULL || strstr(k->name, "dpas") != NULL ||
                        strstr(k->name, "gr_up") != NULL || strstr(k->name, "GrUpMix") != NULL ||
-                       (systolic_all && (strstr(k->name, "Gemm") != NULL || strstr(k->name, "MhcBf16PreMixSq") != NULL ||
-                                         strstr(k->name, "MoeK3GuMB") != NULL || strstr(k->name, "MoeK3DownMB") != NULL ||
-                                         strstr(k->name, "MoeK3GuGrp") != NULL || strstr(k->name, "MoeK3DownGrp") != NULL ||
-                                         strstr(k->name, "MoeK4GuMB") != NULL || strstr(k->name, "MoeK4DownMB") != NULL ||
-                                         strstr(k->name, "MoeK4GuGrp") != NULL || strstr(k->name, "MoeK4DownGrp") != NULL ||
-                                         strstr(k->name, "MoeQ") != NULL))))
-    put_bits(dw, 14, 14, 1u); // SystolicModeEnable = 1 for ALL Xe2 XMX DPAS kernels!
+                       (sm >= 1 && (strstr(k->name, "Gemm") != NULL || strstr(k->name, "MhcBf16PreMixSq") != NULL ||
+                                    strstr(k->name, "MoeK3GuMB") != NULL || strstr(k->name, "MoeK3DownMB") != NULL ||
+                                    strstr(k->name, "MoeK3GuGrp") != NULL || strstr(k->name, "MoeK3DownGrp") != NULL ||
+                                    strstr(k->name, "MoeK4GuMB") != NULL || strstr(k->name, "MoeK4DownMB") != NULL ||
+                                    strstr(k->name, "MoeK4GuGrp") != NULL || strstr(k->name, "MoeK4DownGrp") != NULL ||
+                                    strstr(k->name, "MoeQ") != NULL ||
+                                    strstr(k->name, "HcInjF16") != NULL || strstr(k->name, "LmHead") != NULL)))) {
+    use_sys = 1;
+  }
+  if (use_sys)
+    put_bits(dw, 14, 14, 1u); // SystolicModeEnable = 1!
   put_bits(dw, 18, 23, 2);
   put_bits(dw, 24, 26, 2);
   put_bits(dw, 27, 28, 2);

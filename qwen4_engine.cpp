@@ -4895,7 +4895,7 @@ struct Qwen4Engine {
       uint32_t dplx = (override_df2_plx > 0) ? (uint32_t)override_df2_plx : 16u;
       const bool force_df2_nt1 = (M <= 64) && (
           ((use_i8_nt1_mask & 4) && N_dim == 2048) ||
-          ((use_i8_nt1_mask & 8) && N_dim >= 4096));
+          ((use_i8_nt1_mask & 8) && N_dim >= 4096 && M > 16));
       const bool w_uc = (M <= 32) && ((use_df2_w_uc == 1) || (use_df2_w_uc == 2 && (N_dim >= 2048 || K_dim >= 4096)));
       if (M <= 8) {
         dispatch_esimd(w_uc ? e_i82d_8 : e_i82d_8_l2c, (uint32_t)((N_dim / 16) * P), dplx, a, 9, flush);
@@ -5147,9 +5147,12 @@ struct Qwen4Engine {
         }
       }
       {
-        const B70Kernel *k_swam = (use_df2_swa_gqa == 4) ? k_df2_swa_gqa4_mblk
-                                : ((use_df2_swa_gqa == 2) ? k_df2_swa_gqa2_mblk : k_df2_swa_mblk);
-        uint32_t swa_gx = (use_df2_swa_gqa == 4) ? 4u : ((use_df2_swa_gqa == 2) ? 8u : 16u);
+        const int swa_gqa_eff = (use_df2_swa_gqa == 12) ? ((M >= 16) ? 2 : 0)
+                              : ((use_df2_swa_gqa == 32) ? ((M >= 32) ? 2 : 0)
+                              : ((use_df2_swa_gqa == 34) ? ((M >= 32) ? 4 : 0) : use_df2_swa_gqa));
+        const B70Kernel *k_swam = (swa_gqa_eff == 4) ? k_df2_swa_gqa4_mblk
+                                : ((swa_gqa_eff == 2) ? k_df2_swa_gqa2_mblk : k_df2_swa_mblk);
+        uint32_t swa_gx = (swa_gqa_eff == 4) ? 4u : ((swa_gqa_eff == 2) ? 8u : 16u);
         uint64_t asw[11] = {d_df2_q, DL.k_ring, DL.v_ring, d_df2_bk, d_df2_bv, swa_po, swa_ml,
                             d_slot_arr, d_pos_arr, (uint64_t)B, (uint64_t)swa_pkv};
         b70_batch_dispatch(b70, k_swam, swa_gx, (uint32_t)M, (uint32_t)swa_pkv, 32, 1, 1, asw, 11, 1);
@@ -5322,9 +5325,10 @@ struct Qwen4Engine {
       // 4. Causal SWA-2048 Split-KV Attention + O_proj + Conv+Res+PostLN!
       {
         const int swa_pkv = df2_swa_pkv_solo;
-        const B70Kernel *k_swas = (use_df2_swa_gqa == 4) ? k_df2_swa_gqa4
-                                : ((use_df2_swa_gqa == 2) ? k_df2_swa_gqa2 : k_df2_swa);
-        uint32_t swa_gx = (use_df2_swa_gqa == 4) ? 4u : ((use_df2_swa_gqa == 2) ? 8u : 16u);
+        const int swa_gqa_eff = (use_df2_swa_gqa == 12 || use_df2_swa_gqa == 32 || use_df2_swa_gqa == 34) ? 0 : use_df2_swa_gqa;
+        const B70Kernel *k_swas = (swa_gqa_eff == 4) ? k_df2_swa_gqa4
+                                : ((swa_gqa_eff == 2) ? k_df2_swa_gqa2 : k_df2_swa);
+        uint32_t swa_gx = (swa_gqa_eff == 4) ? 4u : ((swa_gqa_eff == 2) ? 8u : 16u);
         uint64_t asw[9] = {d_df2_q, DL.k_ring, DL.v_ring, d_df2_bk, d_df2_bv, swa_po, swa_ml, d_df2_pos, (uint64_t)swa_pkv};
         b70_batch_dispatch(b70, k_swas, swa_gx, DF2_BLK, (uint32_t)swa_pkv, 32, 1, 1, asw, 9, 1);
         emit_df2_swac(swa_po, swa_ml, d_df2_ao, DF2_BLK, swa_pkv);
@@ -7865,6 +7869,161 @@ struct Qwen4Engine {
               t_moe_shgu, t_moe_shdn, t_moe_rt1p, t_moe_hadg, t_moe_kgu, t_moe_swg, t_moe_kdn, t_moe_cmb,
               t_moe_shgu + t_moe_rt1p + t_moe_hadg + t_moe_kgu + t_moe_swg + t_moe_kdn + t_moe_cmb);
     }
+
+    if (getenv("QW4_PROFILE_74")) {
+      // Climb 74: Complete Cold-DRAM DFlash2 + 10x QSA + Active NT2 MoE + OpenCL/ESIMD Glue + GDN out_proj + Trunk LM-Head profiler!
+      auto time_batch = [&](auto &&fn) -> double {
+        b70_batch_begin(b70); fn(); b70_batch_submit(b70, 30.0);
+        double best = 1e9;
+        for (int r = 0; r < 4; ++r) {
+          b70_batch_begin(b70); fn();
+          double ms = b70_batch_submit(b70, 30.0);
+          if (ms < best) best = ms;
+        }
+        return best;
+      };
+      int C = (M == 8) ? 1 : ((M == 16) ? 2 : ((M == 24) ? 4 : 8));
+      int B = M / C;
+      int32_t sl8[8] = {0,1,2,3,4,5,6,7}, po8[8], kb8[8], na8[8] = {4,4,4,4,4,4,4,4};
+      for (int i = 0; i < 8; ++i) { po8[i] = pos_sim; kb8[i] = i * (max_ctx / 8); }
+      b70_h2d_fast(b70, d_slot_arr, sl8, 32);
+      b70_h2d_fast(b70, d_pos_arr, po8, 32);
+      b70_h2d_fast(b70, d_kv_base_arr, kb8, 32);
+      b70_h2d_fast(b70, d_nacc_arr, na8, 32);
+      b70_h2d_fast(b70, d_df2_pos, &pos_sim, 4);
+
+      // 1. DFlash2 wave-by-wave breakdown (5 real layers + Q4 LM-head + 30x GDN commit + ctx_append!)
+      int p_q = 4, p_kv = 8, p_dn = 8, p_gu = 1;
+      uint64_t swa_po = d_part_dense + (48ULL << 20), swa_ml = d_part_dense + (56ULL << 20);
+      int swa_pkv = 4;
+      double t_df2_ac = time_batch([&]() { for (int l = 0; l < DF2_LAYERS; ++l) emit_df2_f16(df2.L[l].ac_proj, d_df2_h16_b, d_part_dense, M, H_DIM, 512, p_kv, 1, true); });
+      double t_df2_cp = time_batch([&]() { for (int l = 0; l < DF2_LAYERS; ++l) emit_df2_conv_prep_p(d_df2_h16_b, d_part_dense, d_df2_coef, df2.L[l].ac_base, d_df2_h16, M, p_kv, B, false); });
+      double t_df2_qkv = time_batch([&]() { for (int l = 0; l < DF2_LAYERS; ++l) {
+        emit_df2_f16(df2.L[l].q_proj, d_df2_h16, d_part_dense, M, H_DIM, H_DIM, p_q, 0, true);
+        emit_df2_f16(df2.L[l].k_proj, d_df2_h16, d_part_dense + (16ULL<<20), M, H_DIM, 256, p_kv, 0, true);
+        emit_df2_f16(df2.L[l].v_proj, d_df2_h16, d_part_dense + (24ULL<<20), M, H_DIM, 256, p_kv, 1, true);
+      } });
+      double t_df2_qknr = time_batch([&]() { for (int l = 0; l < DF2_LAYERS; ++l) {
+        if (C == 1) {
+          uint64_t aqk[15] = {d_part_dense, d_part_dense+(16ULL<<20), d_part_dense+(24ULL<<20), df2.L[l].q_norm, df2.L[l].k_norm, d_df2_q, d_df2_bk, d_df2_bv, d_df2_pos, 0ULL, 1ULL, (uint64_t)(DF2_SWA-1), (uint64_t)M, (uint64_t)p_q, (uint64_t)p_kv};
+          b70_batch_dispatch(b70, k_df2_qknr_p, 18, (uint32_t)M, 1, 32, 1, 1, aqk, 15, 1);
+        } else {
+          uint64_t aqk[16] = {d_part_dense, d_part_dense+(16ULL<<20), d_part_dense+(24ULL<<20), df2.L[l].q_norm, df2.L[l].k_norm, d_df2_q, d_df2_bk, d_df2_bv, d_slot_arr, d_pos_arr, d_nacc_arr, (uint64_t)M, (uint64_t)B, 1ULL, (uint64_t)p_q, (uint64_t)p_kv};
+          b70_batch_dispatch(b70, k_df2_qknr_mblk_p, 18, (uint32_t)M, 1, 32, 1, 1, aqk, 16, 1);
+        }
+      } });
+      double t_df2_swa = time_batch([&]() { for (int l = 0; l < DF2_LAYERS; ++l) {
+        if (C == 1) {
+          uint64_t asw[9] = {d_df2_q, df2.L[l].k_ring, df2.L[l].v_ring, d_df2_bk, d_df2_bv, swa_po, swa_ml, d_df2_pos, (uint64_t)swa_pkv};
+          b70_batch_dispatch(b70, k_df2_swa, 16, (uint32_t)M, (uint32_t)swa_pkv, 32, 1, 1, asw, 9, 1);
+        } else {
+          uint64_t asw[11] = {d_df2_q, df2.L[l].k_ring, df2.L[l].v_ring, d_df2_bk, d_df2_bv, swa_po, swa_ml, d_slot_arr, d_pos_arr, (uint64_t)B, (uint64_t)swa_pkv};
+          b70_batch_dispatch(b70, k_df2_swa_mblk, 16, (uint32_t)M, (uint32_t)swa_pkv, 32, 1, 1, asw, 11, 1);
+        }
+      } });
+      double t_df2_swac = time_batch([&]() { for (int l = 0; l < DF2_LAYERS; ++l) emit_df2_swac(swa_po, swa_ml, d_df2_ao, M, swa_pkv); });
+      double t_df2_o = time_batch([&]() { for (int l = 0; l < DF2_LAYERS; ++l) emit_df2_f16(df2.L[l].o_proj, d_df2_ao, d_part_dense, M, H_DIM, H_DIM, p_q, 1, true); });
+      double t_df2_crn1 = time_batch([&]() { for (int l = 0; l < DF2_LAYERS; ++l) emit_df2_conv_res_norm_p(d_part_dense, d_df2_q, d_df2_coef, df2.L[l].ac_base, d_df2_res, df2.L[l].post_ln, d_df2_h16_b, M, p_q, B, false); });
+      double t_df2_mc = time_batch([&]() { for (int l = 0; l < DF2_LAYERS; ++l) emit_df2_f16(df2.L[l].mc_proj, d_df2_h16_b, d_part_dense, M, H_DIM, 512, p_kv, 1, true); });
+      double t_df2_gu = time_batch([&]() { for (int l = 0; l < DF2_LAYERS; ++l) {
+        emit_df2_f16(df2.L[l].gate_proj, d_df2_h16, d_df2_g, M, H_DIM, DF2_FF, p_gu, 0, true);
+        emit_df2_f16(df2.L[l].up_proj,   d_df2_h16, d_df2_u, M, H_DIM, DF2_FF, p_gu, 1, true);
+      } });
+      double t_df2_swg = time_batch([&]() { for (int l = 0; l < DF2_LAYERS; ++l) emit_df2_swiglu_p(d_df2_g, d_df2_u, d_df2_g, d_df2_u, d_df2_mlp16, M, DF2_FF, p_gu); });
+      double t_df2_dn = time_batch([&]() { for (int l = 0; l < DF2_LAYERS; ++l) emit_df2_f16(df2.L[l].down_proj, d_df2_mlp16, d_part_dense, M, DF2_FF, H_DIM, p_dn, 1, true); });
+      double t_df2_crn2 = time_batch([&]() { for (int l = 0; l < DF2_LAYERS - 1; ++l) emit_df2_conv_res_norm_p(d_part_dense, d_df2_q, d_df2_coef, df2.L[l].mc_base, d_df2_res, df2.L[l+1].in_ln, d_df2_h16_b, M, p_dn, B, false); });
+      int M_msk = C * (B - 1);
+      int p_lm = (M_msk <= 8) ? P_ver_lm : ((M_msk <= 16) ? 1 : 2);
+      double t_df2_lm = time_batch([&]() { emit_lm_topk32(d_df2_h16, M_msk, p_lm, d_top32_pkt, true, 1, true); });
+      double t_df2_ctx = time_batch([&]() { if (C == 1) emit_df2_ctx_append(M, d_df2_pos, 0, 0); else emit_df2_mblk_ctx_append(C, B); });
+      double t_gdn_cmt = time_batch([&]() {
+        uint32_t glx = (C >= 4) ? 1u : ((C == 2) ? 4u : 8u);
+        int gi = 0;
+        for (int l = 0; l < N_LAYERS; ++l) if (!layers[l].is_qsa) {
+          const GdnVA &G = layers[l].gdn;
+          uint64_t tv = d_part_d + (uint64_t)(gi++) * (C == 1 ? (256ULL<<10) : (1536ULL<<10));
+          if (C == 1) {
+            uint64_t ad[8] = {G.S_pool, tv, G.rep_b, G.rep_a, G.dt_bias, G.A_log, G.S_pool, 4ULL};
+            b70_batch_dispatch(b70, e_gdn_rep4_bf16, (GDN_VH * 32u) / glx, 1, 1, glx, 1, 1, ad, 8, 0);
+          } else {
+            uint64_t ad[11] = {G.S_pool, tv, G.rep_b, G.rep_a, G.dt_bias, G.A_log, G.S_pool, d_slot_arr, d_nacc_arr, (uint64_t)C, (uint64_t)B};
+            b70_batch_dispatch(b70, e_gdn_repm4_bf16, (uint32_t)(GDN_VH * 32 * C) / glx, 1, 1, glx, 1, 1, ad, 11, 0);
+          }
+        }
+        uint64_t az[2] = {d_top32_pkt, 1ULL}; b70_batch_dispatch(b70, k_zero_u4, 1, 1, 1, 32, 1, 1, az, 2, 1);
+      });
+
+      // 2. 10x QSA wave-by-wave breakdown + Trunk LM-head + GDN out_proj P sweep + Active NT2 MoE vs CL/ESIMD glue!
+      auto for10q = [&](auto &&f) { for (int l = 0; l < 40; ++l) if (layers[l].is_qsa) f(layers[l].qsa); };
+      double t_qsa_qkv = time_batch([&]() { for10q([&](const QsaVA &Q) {
+        int piq = pick_i8_dense_p(M, H_DIM, QSA_Q * 2, 1);
+        int pik = pick_i8_dense_p(M, H_DIM, QSA_KV, 1);
+        emit_i8_dense_raw(Q.q_proj.i8, M, H_DIM, QSA_Q * 2, piq, (piq > 1) ? d_part_dense : d_qsa_qg, 0);
+        emit_i8_dense_raw(Q.k_proj.i8, M, H_DIM, QSA_KV,    pik, (pik > 1) ? (d_part_dense+(16ULL<<20)) : d_qsa_k, 0);
+        emit_i8_dense_raw(Q.v_proj.i8, M, H_DIM, QSA_KV,    pik, (pik > 1) ? (d_part_dense+(24ULL<<20)) : d_qsa_v, 1);
+      }); });
+      double t_qsa_nr = time_batch([&]() { for10q([&](const QsaVA &Q) {
+        if (C > 1) {
+          uint64_t anr[12] = {d_qsa_qg, d_qsa_k, d_qsa_v, Q.q_norm, Q.k_norm, d_qsa_q, d_qsa_g, Q.k_q8, Q.v_q8, d_pos_arr, d_kv_base_arr, (uint64_t)B};
+          b70_batch_dispatch(b70, k_qsa_nr_mblk, QSA_QH + QSA_KVH, (uint32_t)M, 1, 32, 1, 1, anr, 12, 1);
+        } else {
+          uint64_t anr[13] = {d_qsa_qg, d_qsa_k, d_qsa_v, Q.q_norm, Q.k_norm, d_qsa_q, d_qsa_g, Q.k_q8, Q.v_q8, d_df2_pos, 0ULL, 0ULL, 0ULL};
+          b70_batch_dispatch(b70, k_qsa_nr, QSA_QH + QSA_KVH, (uint32_t)M, 1, 32, 1, 1, anr, 13, 1);
+        }
+      }); });
+      int qpkv = (M <= 16) ? 16 : 8;
+      double t_qsa_sp = time_batch([&]() { for10q([&](const QsaVA &Q) {
+        if (C > 1) {
+          uint64_t asp[9] = {d_qsa_q, Q.k_q8, Q.v_q8, swa_po, swa_ml, d_pos_arr, d_kv_base_arr, (uint64_t)B, (uint64_t)qpkv};
+          b70_batch_dispatch(b70, k_qsa_sp_mblk, 4, (uint32_t)M, (uint32_t)qpkv, 32, 1, 1, asp, 9, 1);
+        } else {
+          uint64_t asp[12] = {d_qsa_q, Q.k_q8, Q.v_q8, d_qsa_sel, swa_po, swa_ml, d_df2_pos, 0ULL, 0ULL, 0ULL, 0ULL, 16ULL};
+          b70_batch_dispatch(b70, k_qsa_split, 4, (uint32_t)M, 16, 32, 1, 1, asp, 12, 1);
+        }
+      }); });
+      double t_qsa_cb = time_batch([&]() { for10q([&](const QsaVA &) {
+        uint64_t acb[8] = {swa_po, swa_ml, d_qsa_g, d_attn_of16, d_head_am, (uint64_t)M, 0ULL, (uint64_t)(C > 1 ? qpkv : 16)};
+        b70_batch_dispatch(b70, k_qsa_comb_am, QSA_QH, (uint32_t)M, 1, 32, 1, 1, acb, 8, 1);
+        uint64_t aq[6] = {d_attn_of16, d_head_am, d_normed_q8, d_normed_xsc, (uint64_t)QSA_Q, (uint64_t)QSA_QH};
+        b70_batch_dispatch(b70, k_quant_i8_am128, QSA_Q / 128, (uint32_t)M, 1, 32, 1, 1, aq, 6, 1);
+      }); });
+      double t_qsa_o = time_batch([&]() { for10q([&](const QsaVA &Q) {
+        int pi = pick_i8_dense_p(M, QSA_Q, H_DIM, 1);
+        emit_i8_dense_raw(Q.o_proj.i8, M, QSA_Q, H_DIM, pi, (pi > 1) ? d_part_dense : d_y_sub, 1);
+      }); });
+      double t_trunk_lm = time_batch([&]() { emit_lm_topk32(d_x_mixed, M, (M <= 8) ? P_ver_lm : ((M <= 16) ? 1 : 2), d_top32_pkt, false, 1, false); });
+
+      // 3. 30x GDN out_proj P=4 vs P=2 vs P=1 (and 30x k_df2_red)!
+      auto for30g = [&](auto &&f) { for (int l = 0; l < 40; ++l) if (l % 4 != 3) f(layers[l].gdn); };
+      double t_go_p4 = time_batch([&]() { for30g([&](const GdnVA &G) {
+        emit_i8_dense_raw(G.out_proj.i8, M, GDN_V, H_DIM, 4, d_part_dense, 1);
+        uint64_t ar[6] = {d_part_dense, d_y_sub, 0ULL, (uint64_t)M, (uint64_t)H_DIM, 4ULL};
+        b70_batch_dispatch(b70, k_df2_red, H_DIM / 128, (uint32_t)M, 1, 32, 1, 1, ar, 6, 1);
+      }); });
+      double t_go_p2 = time_batch([&]() { for30g([&](const GdnVA &G) {
+        emit_i8_dense_raw(G.out_proj.i8, M, GDN_V, H_DIM, 2, d_part_dense, 1);
+        uint64_t ar[6] = {d_part_dense, d_y_sub, 0ULL, (uint64_t)M, (uint64_t)H_DIM, 2ULL};
+        b70_batch_dispatch(b70, k_df2_red, H_DIM / 128, (uint32_t)M, 1, 32, 1, 1, ar, 6, 1);
+      }); });
+      double t_go_p1 = time_batch([&]() { for30g([&](const GdnVA &G) {
+        emit_i8_dense_raw(G.out_proj.i8, M, GDN_V, H_DIM, 1, d_y_sub, 1);
+      }); });
+
+      fprintf(stderr,
+              "\n[PROF74 M=%2d C=%d B=%d pos=%d] COLD-DRAM DF2 + QSA + LM + GDN_OUT (ms/round):\n"
+              "  DF2_5L: ac=%.2f cp=%.2f qkv=%.2f qknr=%.2f swa=%.2f swac=%.2f o=%.2f crn1=%.2f | mc=%.2f gu=%.2f swg=%.2f dn=%.2f crn2=%.2f | Q4LM=%.2f | SUM=%.2f\n"
+              "  DF2_EX: ctx_append=%.2f | 30xGDN_commit_alone=%.2f\n"
+              "  10*QSA: qkv=%.2f nr=%.2f split=%.2f comb+q=%.2f o=%.2f | SUM=%.2f | TrunkLM=%.2f\n"
+              "  30*GO : P4+red=%.2f | P2+red=%.2f | P1_direct=%.2f\n",
+              M, C, B, pos_sim,
+              t_df2_ac, t_df2_cp, t_df2_qkv, t_df2_qknr, t_df2_swa, t_df2_swac, t_df2_o, t_df2_crn1,
+              t_df2_mc, t_df2_gu, t_df2_swg, t_df2_dn, t_df2_crn2, t_df2_lm,
+              t_df2_ac+t_df2_cp+t_df2_qkv+t_df2_qknr+t_df2_swa+t_df2_swac+t_df2_o+t_df2_crn1+t_df2_mc+t_df2_gu+t_df2_swg+t_df2_dn+t_df2_crn2+t_df2_lm,
+              t_df2_ctx, t_gdn_cmt,
+              t_qsa_qkv, t_qsa_nr, t_qsa_sp, t_qsa_cb, t_qsa_o, t_qsa_qkv+t_qsa_nr+t_qsa_sp+t_qsa_cb+t_qsa_o, t_trunk_lm,
+              t_go_p4, t_go_p2, t_go_p1);
+    }
+
   }
 
   // Climb 12B: Complete Zero-USB-overhead deep component + lx + mb profiler for M=16 (C4) and M=32 (C8)!
@@ -8874,6 +9033,21 @@ int qw4_set_opt(void *handle, const char *key, int val) {
   if (!strcmp(key, "gdn_cmt_pn"))    { e->use_gdn_cmt_pn = val; return 0; }
   if (!strcmp(key, "df2_q16"))       { e->use_df2_q16 = val; return 0; }
   if (!strcmp(key, "df2_plx"))       { e->override_df2_plx = val; return 0; }
+  if (!strcmp(key, "esimd_moe_glue")){ e->use_esimd_moe_glue = val; return 0; }
+  if (!strcmp(key, "k5_lm_topk8"))   { e->use_k5_lm_topk8 = val; return 0; }
+  if (!strcmp(key, "qsa_pkv32"))     { e->override_qsa_pkv32 = val; return 0; }
+  if (!strcmp(key, "i8_big_nt1"))    { e->use_i8_big_nt1 = val; return 0; }
+  if (!strcmp(key, "i8_p_big"))      { e->override_i8_p_big = val; return 0; }
+  if (!strcmp(key, "moe_nt2_m8"))    { e->override_moe_nt2_m8 = val; return 0; }
+  if (!strcmp(key, "moe_gu_nt2"))    { e->override_moe_gu_nt2 = val; return 0; }
+  if (!strcmp(key, "moe_dn_nt2"))    { e->override_moe_dn_nt2 = val; return 0; }
+  if (!strcmp(key, "moe_pgu32"))     { e->override_moe_pgu32 = val; return 0; }
+  if (!strcmp(key, "moe_pdn32"))     { e->override_moe_pdn32 = val; return 0; }
+  if (!strcmp(key, "moe_lx32"))      { e->override_moe_lx32 = val; return 0; }
+  if (!strcmp(key, "moe_pgu24"))     { e->override_moe_pgu24 = val; return 0; }
+  if (!strcmp(key, "moe_dn_lx"))     { e->moe_dn_lx = val; return 0; }
+  if (!strcmp(key, "systolic_mode")) { if (e->b70) b70_set_systolic_mode(e->b70, val); return 0; }
+  if (!strcmp(key, "pf_prof"))       { e->pf_prof = val; return 0; }
   return -2;
 }
 

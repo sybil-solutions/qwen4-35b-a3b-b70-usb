@@ -631,6 +631,9 @@ __kernel void gr_red_apply_and_rmsnorm_f16_i8s(
   size_t mb = (size_t)m * (size_t)H_DIM;
   float ss = 0.0f, am = 0.0f;
   for (uint blk = 0u; blk < H_DIM; blk += 256u) {
+    // Climb 76: Hoist s_cur & w_cur alongside p0..p3 block loads (overlaps 6x1024B/512B loads, 0-ULP!)
+    float8  s_cur = as_float8(intel_sub_group_block_read8((const __global uint *)(sp + blk)));
+    ushort8 w_cur = intel_sub_group_block_read_us8((const __global ushort *)(wp + blk));
     float8 yv;
     if (P_split == 4) {
       size_t b0 = mb + blk;
@@ -653,8 +656,6 @@ __kernel void gr_red_apply_and_rmsnorm_f16_i8s(
       for (; p < P_split; ++p)
         yv += as_float8(intel_sub_group_block_read8((const __global uint *)(part_in + (size_t)p * st + mb + blk)));
     }
-    float8  s_cur = as_float8(intel_sub_group_block_read8((const __global uint *)(sp + blk)));
-    ushort8 w_cur = intel_sub_group_block_read_us8((const __global ushort *)(wp + blk));
     float8 v = fma((float8)(ph), yv, s_cur);
     intel_sub_group_block_write8((__global uint *)(sp + blk), as_uint8(v));
     float8 w  = convert_float8(as_half8(w_cur)) + (float8)(1.0f);
@@ -2506,67 +2507,85 @@ __kernel void moe_k4_swiglu_hadd_grp(
   uint g    = get_group_id(1);
   int ng    = (n_grps_arg > 0) ? n_grps_arg : (int)n_grps_ptr[0];
   if ((int)g >= ng) return;
+  uint cnt = grp_cnt[g];
+  if (cnt == 0u) return;
+  uint cnt_pad = (mb_max <= 8) ? ((cnt <= 1u) ? 1u : ((cnt <= 2u) ? 2u : ((cnt <= 4u) ? 4u : 8u))) : ((cnt + 7u) & ~7u);
   int eid = grp_eid[g];
   __global const uchar *blob = exp_base + (size_t)eid * EXP_BLOB_BYTES;
   uint blk_off = blk * 128u;
-  float4 gsv = convert_float4(as_half4(intel_sub_group_block_read_us4((const __global ushort *)(blob + O_GSVH + blk_off * 2u))));
-  float4 usv = convert_float4(as_half4(intel_sub_group_block_read_us4((const __global ushort *)(blob + O_USVH + blk_off * 2u))));
-  half4  dsh = as_half4(intel_sub_group_block_read_us4((const __global ushort *)(blob + O_DSUH + blk_off * 2u)));
-  uint cnt = grp_cnt[g];
   uint tk_sub = blk * 8u + (lane >> 4);
   uint lo_sub = lane & 15u;
-  uint cnt_pad = (mb_max <= 8) ? ((cnt <= 1u) ? 1u : ((cnt <= 2u) ? 2u : ((cnt <= 4u) ? 4u : 8u))) : ((cnt + 7u) & ~7u);
   size_t tk_stride = (size_t)mb_max * 16ul;
   __global half *dst0 = xh_d_blk + (size_t)g * (32ul * tk_stride) + (size_t)tk_sub * tk_stride + lo_sub;
-  for (uint t = 0u; t < cnt_pad; ++t) {
-    half4 outh = (half4)(0.0h);
-    if (t < cnt) {
-      float4 ga = (float4)(0.0f), ua = (float4)(0.0f);
-      if (P == 4) {
-        size_t g0 = ((size_t)(g * 2u + 0u) * 4ul * (size_t)mb_max + t) * FF_DIM + blk_off;
-        size_t u0 = ((size_t)(g * 2u + 1u) * 4ul * (size_t)mb_max + t) * FF_DIM + blk_off;
-        size_t st = (size_t)mb_max * FF_DIM;
-        float4 ga0 = as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + g0 + 0ul * st)));
-        float4 ga1 = as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + g0 + 1ul * st)));
-        float4 ga2 = as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + g0 + 2ul * st)));
-        float4 ga3 = as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + g0 + 3ul * st)));
-        float4 ua0 = as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + u0 + 0ul * st)));
-        float4 ua1 = as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + u0 + 1ul * st)));
-        float4 ua2 = as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + u0 + 2ul * st)));
-        float4 ua3 = as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + u0 + 3ul * st)));
-        ga = (ga0 + ga1) + (ga2 + ga3);
-        ua = (ua0 + ua1) + (ua2 + ua3);
-      } else if (P == 2) {
-        size_t g0 = ((size_t)(g * 2u + 0u) * 2ul * (size_t)mb_max + t) * FF_DIM + blk_off;
-        size_t u0 = ((size_t)(g * 2u + 1u) * 2ul * (size_t)mb_max + t) * FF_DIM + blk_off;
-        size_t st = (size_t)mb_max * FF_DIM;
-        float4 ga0 = as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + g0)));
-        float4 ga1 = as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + g0 + st)));
-        float4 ua0 = as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + u0)));
-        float4 ua1 = as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + u0 + st)));
-        ga = ga0 + ga1;
-        ua = ua0 + ua1;
-      } else if (P == 1) {
-        ga = as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + ((size_t)(g * 2u + 0u) * (size_t)mb_max + t) * FF_DIM + blk_off)));
-        ua = as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + ((size_t)(g * 2u + 1u) * (size_t)mb_max + t) * FF_DIM + blk_off)));
-      } else {
-        for (int p = 0; p < P; ++p) {
-          ga += as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + (((size_t)(g * 2u + 0u) * (size_t)P + (size_t)p) * (size_t)mb_max + t) * FF_DIM + blk_off)));
-          ua += as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + (((size_t)(g * 2u + 1u) * (size_t)P + (size_t)p) * (size_t)mb_max + t) * FF_DIM + blk_off)));
-        }
-      }
-      float4 gv = fwht128_blk4(ga, lane) * INV_H * gsv;
-      float4 uv = fwht128_blk4(ua, lane) * INV_H * usv;
-      half4  z  = convert_half4((gv / ((float4)(1.0f) + native_exp(-gv))) * uv);
-      float4 dh = fwht128_blk4(convert_float4(z * dsh), lane) * R_SCALE;
-      outh = convert_half4(dh);
+  size_t st = (size_t)mb_max * FF_DIM;
+  size_t g_base = ((size_t)(g * 2u + 0u) * (size_t)P * (size_t)mb_max) * FF_DIM + blk_off;
+  size_t u_base = ((size_t)(g * 2u + 1u) * (size_t)P * (size_t)mb_max) * FF_DIM + blk_off;
+
+  // Climb 76: 1-deep t+1 pipeline on part_gu (100% 0-ULP bit-exact!)
+  ushort4 gsv_h = intel_sub_group_block_read_us4((const __global ushort *)(blob + O_GSVH + blk_off * 2u));
+  ushort4 usv_h = intel_sub_group_block_read_us4((const __global ushort *)(blob + O_USVH + blk_off * 2u));
+  half4   dsh   = as_half4(intel_sub_group_block_read_us4((const __global ushort *)(blob + O_DSUH + blk_off * 2u)));
+
+  #define LOAD_GU_TOK(TT, GA, UA) do { \
+    size_t _go = g_base + (size_t)(TT) * FF_DIM; \
+    size_t _uo = u_base + (size_t)(TT) * FF_DIM; \
+    if (P == 2) { \
+      float4 _g0 = as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + _go))); \
+      float4 _g1 = as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + _go + st))); \
+      float4 _u0 = as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + _uo))); \
+      float4 _u1 = as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + _uo + st))); \
+      (GA) = _g0 + _g1; (UA) = _u0 + _u1; \
+    } else if (P == 4) { \
+      float4 _g0 = as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + _go + 0ul * st))); \
+      float4 _g1 = as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + _go + 1ul * st))); \
+      float4 _g2 = as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + _go + 2ul * st))); \
+      float4 _g3 = as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + _go + 3ul * st))); \
+      float4 _u0 = as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + _uo + 0ul * st))); \
+      float4 _u1 = as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + _uo + 1ul * st))); \
+      float4 _u2 = as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + _uo + 2ul * st))); \
+      float4 _u3 = as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + _uo + 3ul * st))); \
+      (GA) = (_g0 + _g1) + (_g2 + _g3); (UA) = (_u0 + _u1) + (_u2 + _u3); \
+    } else if (P == 1) { \
+      (GA) = as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + _go))); \
+      (UA) = as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + _uo))); \
+    } else { \
+      (GA) = (float4)(0.0f); (UA) = (float4)(0.0f); \
+      for (int _p = 0; _p < P; ++_p) { \
+        (GA) += as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + _go + (size_t)_p * st))); \
+        (UA) += as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + _uo + (size_t)_p * st))); \
+      } \
+    } \
+  } while (0)
+
+  float4 ga_cur, ua_cur;
+  LOAD_GU_TOK(0u, ga_cur, ua_cur);
+  float4 gsv = convert_float4(as_half4(gsv_h));
+  float4 usv = convert_float4(as_half4(usv_h));
+
+  for (uint t = 0u; t < cnt; ++t) {
+    float4 ga = ga_cur, ua = ua_cur;
+    if (t + 1u < cnt) {
+      LOAD_GU_TOK(t + 1u, ga_cur, ua_cur);
     }
+    float4 gv = fwht128_blk4(ga, lane) * INV_H * gsv;
+    float4 uv = fwht128_blk4(ua, lane) * INV_H * usv;
+    half4  z  = convert_half4((gv / ((float4)(1.0f) + native_exp(-gv))) * uv);
+    float4 dh = fwht128_blk4(convert_float4(z * dsh), lane) * R_SCALE;
+    half4 outh = convert_half4(dh);
     __global half *dt = dst0 + (size_t)t * 16ul;
     dt[0ul * tk_stride] = outh.x;
     dt[2ul * tk_stride] = outh.y;
     dt[4ul * tk_stride] = outh.z;
     dt[6ul * tk_stride] = outh.w;
   }
+  for (uint t = cnt; t < cnt_pad; ++t) {
+    __global half *dt = dst0 + (size_t)t * 16ul;
+    dt[0ul * tk_stride] = (half)0.0h;
+    dt[2ul * tk_stride] = (half)0.0h;
+    dt[4ul * tk_stride] = (half)0.0h;
+    dt[6ul * tk_stride] = (half)0.0h;
+  }
+  #undef LOAD_GU_TOK
 }
 
 // 7h. Climb 48F: 512B Block-IO Coalesced O(8) Direct-Indexed MoE Down Combine + Shared + GatedResidual Apply!
@@ -2585,12 +2604,13 @@ __kernel void moe_k4_combine_apply_grp_batch(
   uint m       = get_group_id(1);
   uint blk_off = blk * 128u;
 
+  // Climb 77: Overlap y_shared & tok_slots loads (reverted s0..s3 hoist which regressed M=32 +0.08ms/rnd, 0-ULP!)
   float raw_g = (lane == 0u) ? sh_gate_raw_m[m] : 0.0f;
   raw_g = intel_sub_group_shuffle(raw_g, 0u);
   float sh_g = 1.0f / (1.0f + native_exp(-raw_g));
+  uint8 s8 = vload8(0, tok_slots + (size_t)m * 8ul);
   float4 total = as_float4(intel_sub_group_block_read4((const __global uint *)(y_shared_m + (size_t)m * H_DIM + blk_off))) * sh_g;
 
-  uint8 s8 = vload8(0, tok_slots + (size_t)m * 8ul);
   uint sl_a[8] = {s8.s0, s8.s1, s8.s2, s8.s3, s8.s4, s8.s5, s8.s6, s8.s7};
   #pragma unroll 4
   for (uint k = 0u; k < 8u; k += 2u) {
@@ -2601,7 +2621,6 @@ __kernel void moe_k4_combine_apply_grp_batch(
     size_t fl1 = (size_t)g1 * (size_t)mb_max + t1;
     __global const uchar *b0 = exp_base + (size_t)grp_eid[g0] * EXP_BLOB_BYTES;
     __global const uchar *b1 = exp_base + (size_t)grp_eid[g1] * EXP_BLOB_BYTES;
-    // Climb 69A: Hoist sv0/sv1 + w0/w1 to overlap 256B O_DSVH & grp_ws loads with part_d reads (0-ULP!)
     ushort4 sv0h = intel_sub_group_block_read_us4((const __global ushort *)(b0 + O_DSVH + blk_off * 2u));
     ushort4 sv1h = intel_sub_group_block_read_us4((const __global ushort *)(b1 + O_DSVH + blk_off * 2u));
     float  w0  = grp_ws[fl0], w1 = grp_ws[fl1];
@@ -4571,8 +4590,7 @@ __kernel void gr_red_silu_i8_inj(
   uint lane = get_local_id(0);
   uint m    = get_group_id(1);
   if ((int)m >= M) return;
-  // Climb 67B: Issue first 4x1024B part loads concurrently with part_inj (grf=128 spill=0, 0-ULP!)
-  float4 sj = (float4)(0.0f);
+  // Climb 80: 6-way (6 KiB in-flight) Pipelined HC Down+Inject Reduce + early Y_inj store (grf=128 spill=0, 0-ULP!)
   float8 a = (float8)(0.0f);
   size_t st = (size_t)M * 256ul;
   int p = 0;
@@ -4583,22 +4601,59 @@ __kernel void gr_red_silu_i8_inj(
     float8 v2 = as_float8(intel_sub_group_block_read8((const __global uint *)(part + b0 + 2ul * st)));
     float8 v3 = as_float8(intel_sub_group_block_read8((const __global uint *)(part + b0 + 3ul * st)));
     if (Y_inj != 0) {
+      float4 sj = (float4)(0.0f);
       for (uint pi = lane; pi < (uint)P_split; pi += 32u)
         sj += vload4(0, part_inj + ((size_t)pi * (size_t)M + (size_t)m) * 4ul);
+      float j0 = sub_group_reduce_add(sj.x);
+      float j1 = sub_group_reduce_add(sj.y);
+      float j2 = sub_group_reduce_add(sj.z);
+      float j3 = sub_group_reduce_add(sj.w);
+      if (lane == 0u) {
+        __global float *yp = Y_inj + (size_t)m * 4ul;
+        yp[0] = 2.0f / (1.0f + native_exp(-j0 * scale));
+        yp[1] = 2.0f / (1.0f + native_exp(-j1 * scale));
+        yp[2] = 2.0f / (1.0f + native_exp(-j2 * scale));
+        yp[3] = 2.0f / (1.0f + native_exp(-j3 * scale));
+      }
     }
-    a = (v0 + v1) + (v2 + v3);
     p = 4;
+    if (P_split >= 8) {
+      size_t b4 = b0 + 4ul * st;
+      float8 n0 = as_float8(intel_sub_group_block_read8((const __global uint *)(part + b4 + 0ul * st)));
+      float8 n1 = as_float8(intel_sub_group_block_read8((const __global uint *)(part + b4 + 1ul * st)));
+      a = (v0 + v1) + (v2 + v3);
+      for (; p + 3 < P_split; p += 4) {
+        size_t bp = ((size_t)p * (size_t)M + (size_t)m) * 256ul;
+        float8 c2 = as_float8(intel_sub_group_block_read8((const __global uint *)(part + bp + 2ul * st)));
+        float8 c3 = as_float8(intel_sub_group_block_read8((const __global uint *)(part + bp + 3ul * st)));
+        float8 nx0 = (float8)(0.0f), nx1 = (float8)(0.0f);
+        if (p + 7 < P_split) {
+          size_t bnx = bp + 4ul * st;
+          nx0 = as_float8(intel_sub_group_block_read8((const __global uint *)(part + bnx + 0ul * st)));
+          nx1 = as_float8(intel_sub_group_block_read8((const __global uint *)(part + bnx + 1ul * st)));
+        }
+        a += (n0 + n1) + (c2 + c3);
+        n0 = nx0;
+        n1 = nx1;
+      }
+    } else {
+      a = (v0 + v1) + (v2 + v3);
+    }
   } else if (Y_inj != 0) {
+    float4 sj = (float4)(0.0f);
     for (uint pi = lane; pi < (uint)P_split; pi += 32u)
       sj += vload4(0, part_inj + ((size_t)pi * (size_t)M + (size_t)m) * 4ul);
-  }
-  for (; p + 3 < P_split; p += 4) {
-    size_t b0 = ((size_t)p * (size_t)M + (size_t)m) * 256ul;
-    float8 v0 = as_float8(intel_sub_group_block_read8((const __global uint *)(part + b0 + 0ul * st)));
-    float8 v1 = as_float8(intel_sub_group_block_read8((const __global uint *)(part + b0 + 1ul * st)));
-    float8 v2 = as_float8(intel_sub_group_block_read8((const __global uint *)(part + b0 + 2ul * st)));
-    float8 v3 = as_float8(intel_sub_group_block_read8((const __global uint *)(part + b0 + 3ul * st)));
-    a += (v0 + v1) + (v2 + v3);
+    float j0 = sub_group_reduce_add(sj.x);
+    float j1 = sub_group_reduce_add(sj.y);
+    float j2 = sub_group_reduce_add(sj.z);
+    float j3 = sub_group_reduce_add(sj.w);
+    if (lane == 0u) {
+      __global float *yp = Y_inj + (size_t)m * 4ul;
+      yp[0] = 2.0f / (1.0f + native_exp(-j0 * scale));
+      yp[1] = 2.0f / (1.0f + native_exp(-j1 * scale));
+      yp[2] = 2.0f / (1.0f + native_exp(-j2 * scale));
+      yp[3] = 2.0f / (1.0f + native_exp(-j3 * scale));
+    }
   }
   for (; p < P_split; ++p) {
     size_t b0 = ((size_t)p * (size_t)M + (size_t)m) * 256ul;
@@ -4615,19 +4670,6 @@ __kernel void gr_red_silu_i8_inj(
   if (lane == 0u) Y_xsc[m] = sc;
   uchar8 q = as_uchar8(convert_char8(clamp(convert_int8_rte(a * isc), (int8)(-127), (int8)(127))));
   intel_sub_group_block_write_uc8((__global uchar *)(Y_i8 + (size_t)m * 256ul), q);
-  if (Y_inj != 0) {
-    float j0 = sub_group_reduce_add(sj.x);
-    float j1 = sub_group_reduce_add(sj.y);
-    float j2 = sub_group_reduce_add(sj.z);
-    float j3 = sub_group_reduce_add(sj.w);
-    if (lane == 0u) {
-      __global float *yp = Y_inj + (size_t)m * 4ul;
-      yp[0] = 2.0f / (1.0f + native_exp(-j0 * scale));
-      yp[1] = 2.0f / (1.0f + native_exp(-j1 * scale));
-      yp[2] = 2.0f / (1.0f + native_exp(-j2 * scale));
-      yp[3] = 2.0f / (1.0f + native_exp(-j3 * scale));
-    }
-  }
 }
 
 // 13g. Climb 12A: FUSED LM-Head Split-K Reduce + FWHT-128 + svh + TopK32 Stage-1!

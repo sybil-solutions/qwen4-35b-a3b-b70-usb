@@ -73,6 +73,7 @@ int b70_sram_write(B70Ctx *ctx, int slot_start, const void *data, size_t len);
 // Register a pre-parsed kernel (upload ISA to VRAM)
 int  b70_register_kernel(B70Ctx *ctx, B70Kernel *k, const void *isa_bytes, size_t isa_len);
 void b70_set_copy_kernel(B70Ctx *ctx, const B70Kernel *copy_k);
+void b70_set_systolic_mode(B70Ctx *ctx, int mode);
 
 // Fast pipelined double-buffered SRAM H2D & D2H DMA (~400 MB/s H2D, ~340 MB/s D2H!)
 int b70_h2d_fast(B70Ctx *ctx, uint64_t dst_va, const void *host_src, size_t len);
