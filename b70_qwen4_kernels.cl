@@ -3063,10 +3063,12 @@ __kernel void df2_swa_attn_combine(
     if (lp > 0.0f) {
       float w = native_exp2(part_ml[idx] - m_max);
       l_tot += w * lp;
-      acc = fma((float4)(w), vload4(lane, part_o + (((size_t)p * 64ul + (size_t)l) * 16ul + (size_t)qh) * 128ul), acc);
+      float4 po = as_float4(intel_sub_group_block_read4((const __global uint *)(part_o + (((size_t)p * 64ul + (size_t)l) * 16ul + (size_t)qh) * 128ul)));
+      acc = fma((float4)(w), po, acc);
     }
   }
-  vstore4(convert_half4(acc * (1.0f / fmax(l_tot, 1e-20f))), lane, o_f16 + ((size_t)l * 16ul + (size_t)qh) * 128ul);
+  intel_sub_group_block_write_us4((__global ushort *)(o_f16 + ((size_t)l * 16ul + (size_t)qh) * 128ul),
+                                  as_ushort4(convert_half4(acc * (1.0f / fmax(l_tot, 1e-20f)))));
 }
 
 // 10i. DFlash2 Dense SwiGLU (FF=6144): Grid: (48, M, 1), local: (32, 1, 1)
@@ -4353,11 +4355,12 @@ __kernel void df2_swa_attn_combine_i8(
       if (lp > 0.0f) {
         float w = native_exp2(part_ml[idx] - m_max);
         l_tot += w * lp;
-        acc = fma((float4)(w), vload4(lane, part_o + (((size_t)p * 64ul + (size_t)l) * 16ul + (size_t)qh) * 128ul), acc);
+        float4 po = as_float4(intel_sub_group_block_read4((const __global uint *)(part_o + (((size_t)p * 64ul + (size_t)l) * 16ul + (size_t)qh) * 128ul)));
+        acc = fma((float4)(w), po, acc);
       }
     }
     float4 y = acc * (1.0f / fmax(l_tot, 1e-20f));
-    vstore4(convert_half4(y), lane, dst + (size_t)qh * 128ul);
+    intel_sub_group_block_write_us4((__global ushort *)(dst + (size_t)qh * 128ul), as_ushort4(convert_half4(y)));
     float4 av = fabs(y);
     am = fmax(am, fmax(fmax(av.x, av.y), fmax(av.z, av.w)));
   }
@@ -4421,6 +4424,11 @@ __kernel void gr_red_silu_i8_inj(
   uint lane = get_local_id(0);
   uint m    = get_group_id(1);
   if ((int)m >= M) return;
+  float4 sj = (float4)(0.0f);
+  if (Y_inj != 0) {
+    for (uint pi = lane; pi < (uint)P_split; pi += 32u)
+      sj += vload4(0, part_inj + ((size_t)pi * (size_t)M + (size_t)m) * 4ul);
+  }
   float8 a = (float8)(0.0f);
   int p = 0;
   for (; p + 3 < P_split; p += 4) {
@@ -4435,11 +4443,6 @@ __kernel void gr_red_silu_i8_inj(
   for (; p < P_split; ++p) {
     size_t b0 = ((size_t)p * (size_t)M + (size_t)m) * 256ul;
     a += as_float8(intel_sub_group_block_read8((const __global uint *)(part + b0)));
-  }
-  float4 sj = (float4)(0.0f);
-  if (Y_inj != 0) {
-    for (uint pi = lane; pi < (uint)P_split; pi += 32u)
-      sj += vload4(0, part_inj + ((size_t)pi * (size_t)M + (size_t)m) * 4ul);
   }
   a *= scale;
   a = a / ((float8)(1.0f) + native_exp(-a));
@@ -4560,6 +4563,11 @@ __kernel void gr_red_silu_f16_inj(
   uint lane = get_local_id(0);
   uint m    = get_group_id(1);
   if ((int)m >= M) return;
+  float4 sj = (float4)(0.0f);
+  if (Y_inj != 0) {
+    for (uint pi = lane; pi < (uint)P_split; pi += 32u)
+      sj += vload4(0, part_inj + ((size_t)pi * (size_t)M + (size_t)m) * 4ul);
+  }
   float8 a = (float8)(0.0f);
   int p = 0;
   for (; p + 3 < P_split; p += 4) {
@@ -4574,11 +4582,6 @@ __kernel void gr_red_silu_f16_inj(
   for (; p < P_split; ++p) {
     size_t b0 = ((size_t)p * (size_t)M + (size_t)m) * 256ul;
     a += as_float8(intel_sub_group_block_read8((const __global uint *)(part + b0)));
-  }
-  float4 sj = (float4)(0.0f);
-  if (Y_inj != 0) {
-    for (uint pi = lane; pi < (uint)P_split; pi += 32u)
-      sj += vload4(0, part_inj + ((size_t)pi * (size_t)M + (size_t)m) * 4ul);
   }
   a *= scale;
   a = a / ((float8)(1.0f) + native_exp(-a));

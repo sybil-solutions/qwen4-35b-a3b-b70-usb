@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Qwen4-35B-A3B Single B70 Speed Climb — Climb 58: 340 C1 Code · 399/421 C2 · 488 C4 · 743 Wall / 785 Eng C8</title>
+<title>Qwen4-35B-A3B Single B70 Speed Climb — Climb 62C: 339 C1 Code · 400/424 C2 · 508/534 C4 · 751 Wall / 791 Eng C8</title>
 <style>
   * { box-sizing: border-box; }
   body {
@@ -65,47 +65,47 @@
 <body>
   <div class="hdr">
     <h1>Qwen4-35B-A3B (EXL3 4.17bpw) · Single Intel Arc Pro B70 32 GB USB4 + Mac mini M4</h1>
-    <div class="meta">Climb 58 · ALL 7/7 CRUSHED EVEN COLD · 337–340 C1 Code · 399 C2 · 488 C4 · 743 Wall / 785 Eng C8 · 1M Q8_0 KV · 128K 3.48k · 0.00 MiB Swap</div>
+    <div class="meta">Climb 62C · ALL 7/7 CRUSHED EVEN COLD · 400 C2 · 508 C4 (+20 tok/s) · 751 Wall / 791 Eng C8 · 0.0ms Post · 1M Q8_0 KV · 0.00 MiB Swap</div>
   </div>
   <div class="kpis">
     <div class="kpi">
       <div class="kpi-lbl">C1 Prose / Code / Math</div>
-      <div class="kpi-val">196 / 337 / 283</div>
-      <div class="kpi-sub">Peak 340 Code · Cold 170 / 297 / 252 ✓</div>
+      <div class="kpi-val">194 / 337 / 281</div>
+      <div class="kpi-sub">Peak 339 / 283 · Cold 169 / 296 / 251 ✓</div>
     </div>
     <div class="kpi">
       <div class="kpi-lbl">C2 / C4 / C8 Wall (Eng)</div>
-      <div class="kpi-val">399 / 488 / 743</div>
-      <div class="kpi-sub">Eng 421 / 513 / 785 · 2.76s C8 ✓</div>
+      <div class="kpi-val">400 / 508 / 751</div>
+      <div class="kpi-sub">Eng 424 / 534 / 791 · 0.0ms Post · 2.73s C8 ✓</div>
     </div>
     <div class="kpi">
       <div class="kpi-lbl">8K / 32K / 128K Prefill</div>
-      <div class="kpi-val">3.21 / 3.65 / 3.48k</div>
-      <div class="kpi-sub">3/3 Needles PASS · 128K +113 tok/s ✓</div>
+      <div class="kpi-val">3.45 / 3.68 / 3.33k</div>
+      <div class="kpi-sub">3/3 Needles PASS · 32K Dec 300 tok/s ✓</div>
     </div>
     <div class="kpi">
       <div class="kpi-lbl">1M Q8_0 KV · Vision · Swap</div>
       <div class="kpi-val">1,048,576 · 0.0M</div>
-      <div class="kpi-sub">30.72/31.75 GiB · 12.6ms trunk · 298 kernels</div>
+      <div class="kpi-sub">30.72/31.75 GiB · 299 zero-spill Xe2 kernels</div>
     </div>
   </div>
 
   <div class="panel">
-    <div class="ptitle">Target Scorecard — Climb 58 Unified Default (Zero Env Vars!) <span class="psub">7/7 Crushed Warm AND Cold · 100% 0-ULP Bit-Exact · 298 Zero-Spill Xe2 Kernels</span></div>
+    <div class="ptitle">Target Scorecard — Climb 62C Unified Default (Zero Env Vars!) <span class="psub">7/7 Crushed Warm AND Cold · Vision Preloaded ON · 299 Zero-Spill Xe2 Kernels</span></div>
     <div class="tgrid">
-      <div class="tcard"><div class="tname">Prefill 32K</div><div class="tnum">3,654</div><div class="tgoal">&gt;1000 · 3.65× ✓</div><div class="bar-bg"><div class="bar-fg" style="width:100%"></div></div></div>
-      <div class="tcard"><div class="tname">C1 Prose</div><div class="tnum">195.6</div><div class="tgoal">&ge;100 · 1.96× ✓</div><div class="bar-bg"><div class="bar-fg" style="width:100%"></div></div></div>
+      <div class="tcard"><div class="tname">Prefill 32K</div><div class="tnum">3,678</div><div class="tgoal">&gt;1000 · 3.68× ✓</div><div class="bar-bg"><div class="bar-fg" style="width:100%"></div></div></div>
+      <div class="tcard"><div class="tname">C1 Prose</div><div class="tnum">193.6</div><div class="tgoal">&ge;100 · 1.94× ✓</div><div class="bar-bg"><div class="bar-fg" style="width:100%"></div></div></div>
       <div class="tcard"><div class="tname">C1 Code</div><div class="tnum">337.3</div><div class="tgoal">&ge;150 · 2.25× ✓</div><div class="bar-bg"><div class="bar-fg" style="width:100%"></div></div></div>
-      <div class="tcard"><div class="tname">C1 Math</div><div class="tnum">283.1</div><div class="tgoal">&ge;200 · 1.42× ✓</div><div class="bar-bg"><div class="bar-fg" style="width:100%"></div></div></div>
-      <div class="tcard"><div class="tname">C2 Mixed</div><div class="tnum">398.5</div><div class="tgoal">&ge;250 · 1.59× ✓</div><div class="bar-bg"><div class="bar-fg" style="width:100%"></div></div></div>
-      <div class="tcard"><div class="tname">C4 Mixed</div><div class="tnum">488.5</div><div class="tgoal">&ge;400 · 1.22× ✓</div><div class="bar-bg"><div class="bar-fg" style="width:100%"></div></div></div>
-      <div class="tcard"><div class="tname">C8 Mixed</div><div class="tnum">743.0</div><div class="tgoal">&ge;600 · 1.24× ✓</div><div class="bar-bg"><div class="bar-fg" style="width:100%"></div></div></div>
+      <div class="tcard"><div class="tname">C1 Math</div><div class="tnum">280.5</div><div class="tgoal">&ge;200 · 1.40× ✓</div><div class="bar-bg"><div class="bar-fg" style="width:100%"></div></div></div>
+      <div class="tcard"><div class="tname">C2 Mixed</div><div class="tnum">399.5</div><div class="tgoal">&ge;250 · 1.60× ✓</div><div class="bar-bg"><div class="bar-fg" style="width:100%"></div></div></div>
+      <div class="tcard"><div class="tname">C4 Mixed</div><div class="tnum">507.4</div><div class="tgoal">&ge;400 · 1.27× ✓</div><div class="bar-bg"><div class="bar-fg" style="width:100%"></div></div></div>
+      <div class="tcard"><div class="tname">C8 Mixed</div><div class="tnum">748.4</div><div class="tgoal">&ge;600 · 1.25× ✓</div><div class="bar-bg"><div class="bar-fg" style="width:100%"></div></div></div>
     </div>
   </div>
 
   <div class="grid2">
     <div class="panel">
-      <div class="ptitle">Wall-Clock Speed Climb (S1 → Climb 58) <span class="psub">tok/s wall-clock</span></div>
+      <div class="ptitle">Wall-Clock Speed Climb (S1 → Climb 62C) <span class="psub">tok/s wall-clock</span></div>
       <svg id="chart-dec" width="100%" height="250" viewBox="0 0 480 250"></svg>
       <div class="legend">
         <span class="leg-item"><span class="dot" style="background:#a78bfa"></span>C8 Mix</span>
@@ -116,7 +116,7 @@
       </div>
     </div>
     <div class="panel">
-      <div class="ptitle">C8 Wall Time Waterfall (2,048 Tokens) <span class="psub">ms total (Climb 8A → 58)</span></div>
+      <div class="ptitle">C8 Wall Time Waterfall (2,048 Tokens) <span class="psub">ms total (Climb 8A → 62C)</span></div>
       <svg id="chart-wf" width="100%" height="250" viewBox="0 0 480 250"></svg>
       <div class="legend">
         <span class="leg-item"><span class="dot" style="background:#38bdf8"></span>B70 Trunk</span>
@@ -128,7 +128,7 @@
   </div>
 
   <div class="panel">
-    <div class="ptitle">Verified Speed-Climb Ledger (S1 → Climb 58) <span class="psub">Plain `serve_qwen4.py --ngram-cache-mb 4096 --lazy-vision` (Zero Env Vars!)</span></div>
+    <div class="ptitle">Verified Speed-Climb Ledger (S1 → Climb 62C) <span class="psub">Plain `serve_qwen4.py --ngram-cache-mb 4096` (Vision Preloaded ON, Zero Env Vars!)</span></div>
     <div class="tbl-wrap">
       <table>
         <thead>
@@ -147,7 +147,8 @@
           <tr><td>51B (2D-Pipe+QSA8)</td><td>192.3</td><td>331.8</td><td>277.8</td><td>3,438 / 3,668 / 3,321</td><td>392 / 416</td><td>484 / 510</td><td>735 / 778</td><td>1.05M</td><td>0.0M</td></tr>
           <tr><td>53 (Hoist+DF2-NT1)</td><td>192.1</td><td>333.2</td><td>277.9</td><td>3,451 / 3,691 / 3,340</td><td>393 / 417</td><td>485 / 511</td><td>737 / 780</td><td>1.05M</td><td>0.0M</td></tr>
           <tr><td>55 (WaveOvl+SRAM+Skip)</td><td>192.6</td><td>333.9</td><td>278.6</td><td>3,456 / 3,680 / 3,368</td><td>395 / 421</td><td>488 / 513</td><td>740 / 782</td><td>1.05M</td><td>0.0M</td></tr>
-          <tr><td><b>58 (M&ge;2Ovl+QSA+L0+Pf)</b></td><td class="hi">195.6</td><td class="hi">337.3</td><td class="hi">283.1</td><td class="hi">3,212 / 3,654 / 3,481</td><td class="hi">399 / 421</td><td class="hi">488 / 513</td><td class="hi">743 / 785</td><td class="hi">1.05M</td><td class="hi">0.0M</td></tr>
+          <tr><td>58 (M&ge;2Ovl+QSA+L0+Pf)</td><td>195.6</td><td>337.3</td><td>283.1</td><td>3,212 / 3,654 / 3,481</td><td>399 / 421</td><td>488 / 513</td><td>743 / 785</td><td>1.05M</td><td>0.0M</td></tr>
+          <tr><td><b>62C (FusedPost+Tk1+Pipe)</b></td><td class="hi">193.6</td><td class="hi">337.3</td><td class="hi">280.5</td><td class="hi">3,446 / 3,678 / 3,330</td><td class="hi">400 / 423</td><td class="hi">507 / 533</td><td class="hi">748 / 789</td><td class="hi">1.05M</td><td class="hi">0.0M</td></tr>
         </tbody>
       </table>
     </div>
@@ -188,12 +189,12 @@ function lineChart(svgId, labels, series, yMax, yTicks, refLines) {
   }
   svg.innerHTML = s;
 }
-lineChart('chart-dec', ['S1','4B','8A','12A','20','32B','46B','55','58'], [
-  { col: c4, vals: [null, null, 323.7, 498.0, 629.5, 677.7, 718.3, 739.7, 743.0], dy: -8, lastOnly: true },
-  { col: c1, vals: [115.6, 138.1, 238.2, 328.4, 410.6, 440.3, 469.5, 488.3, 488.5], dy: -8 },
-  { col: c5, vals: [69.3, 79.7, 257.6, 286.3, 307.9, 353.1, 379.1, 395.2, 398.5], dy: -7, lastOnly: true },
-  { col: c2, vals: [null, 129.7, 197.9, 232.9, 239.8, 265.2, 316.6, 333.9, 337.3], dy: -7, lastOnly: true },
-  { col: c3, vals: [null, 102.7, 198.6, 191.5, 235.8, 221.9, 264.4, 278.6, 283.1], dy: 14, lastOnly: true },
+lineChart('chart-dec', ['S1','4B','8A','12A','20','32B','46B','58','62C'], [
+  { col: c4, vals: [null, null, 323.7, 498.0, 629.5, 677.7, 718.3, 743.0, 748.4], dy: -8, lastOnly: true },
+  { col: c1, vals: [115.6, 138.1, 238.2, 328.4, 410.6, 440.3, 469.5, 488.5, 507.4], dy: -8 },
+  { col: c5, vals: [69.3, 79.7, 257.6, 286.3, 307.9, 353.1, 379.1, 398.5, 399.5], dy: -7, lastOnly: true },
+  { col: c2, vals: [null, 129.7, 197.9, 232.9, 239.8, 265.2, 316.6, 337.3, 337.3], dy: -7, lastOnly: true },
+  { col: c3, vals: [null, 102.7, 198.6, 191.5, 235.8, 221.9, 264.4, 283.1, 280.5], dy: 14, lastOnly: true },
 ], 800, [0, 200, 400, 600, 750], [
   { y: 600, col: c4, lbl: 'C8 goal 600' },
   { y: 400, col: c1, lbl: 'C4 goal 400' },
@@ -210,8 +211,8 @@ lineChart('chart-dec', ['S1','4B','8A','12A','20','32B','46B','55','58'], [
     { lbl: '12A (498)', segs: [3260, 540,  260, 53] },
     { lbl: '20 (630)',  segs: [2649, 435,  129, 40] },
     { lbl: '32B (678)', segs: [2461, 390,  131, 41] },
-    { lbl: '55  (740)', segs: [2269, 328,  131, 41] },
-    { lbl: '58  (743)', segs: [2261, 325,  130, 41], win: true },
+    { lbl: '58  (743)', segs: [2261, 325,  130, 41] },
+    { lbl: '62C (748)', segs: [2246, 325,  130, 36], win: true },
   ];
   const cols = [c1, c4, c3, c2];
   let s = '';

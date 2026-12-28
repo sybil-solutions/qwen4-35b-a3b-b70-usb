@@ -209,6 +209,7 @@ ESIMD_KERNELS = [
     "EsimdGrUpMixInt82D8x16Split4", "EsimdGrUpMixInt82D16x16Split4", "EsimdGrUpMixInt82D32x16Split4",
     "EsimdMoeHadGuDual", "EsimdMoeSwigluHadd", "EsimdMoeCombineApply", "EsimdDpasK5LmTopk8", "EsimdLmRedTopk32",
     "EsimdRouterPackCnt", "EsimdRouterPackGroups",
+    "EsimdTopk1F16",
 ]
 
 def main():

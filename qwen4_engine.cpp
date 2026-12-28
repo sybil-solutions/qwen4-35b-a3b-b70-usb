@@ -944,6 +944,7 @@ struct Qwen4Engine {
   const B70Kernel *e_i8g128_f16_8 = nullptr, *e_i8g128_f16_16 = nullptr, *e_i8g128_f16_32 = nullptr;
   const B70Kernel *e_q4g128_f16_8 = nullptr, *e_q4g128_f16_16 = nullptr, *e_q4g128_f16_32 = nullptr;
   const B70Kernel *e_q4g128_nt2_f16_8 = nullptr, *e_q4g128_nt2_f16_16 = nullptr, *e_q4g128_nt2_f16_32 = nullptr;
+  const B70Kernel *e_tk1_f16 = nullptr;
   const B70Kernel *e_q4g32_f16_8 = nullptr, *e_q4g32_f16_16 = nullptr, *e_q4g32_f16_32 = nullptr;
   const B70Kernel *e_i82d_8 = nullptr, *e_i82d_16 = nullptr, *e_i82d_32 = nullptr, *e_i82d_16x32 = nullptr, *e_i82d_32x32 = nullptr;
   const B70Kernel *e_i82d_8_l2c = nullptr, *e_i82d_16_l2c = nullptr, *e_i82d_32_l2c = nullptr, *e_i82d_16x32_l2c = nullptr, *e_i82d_32x32_l2c = nullptr;
@@ -1072,8 +1073,10 @@ struct Qwen4Engine {
   B70Recorded rec_df2_post_draft[DF2_BLK + 1];  // Climb 3: FUSED Rollback + DFlash2 ctx-KV append + 7-token parallel draft!
   B70Recorded rec_df2_slot_draft;               // Climb 5: Any-slot initial 3-draft block (C=1, B=4)
   B70Recorded rec_mblk_verify[MAX_SLOTS + 1];          // Climb 5: Multi-slot DFlash2 verify (C=1..4, B=(C<=2)?4:2)
-  B70Recorded rec_df2_mblk_post_draft[MAX_SLOTS + 1];  // Climb 5: FUSED Multi-slot Rollback + CtxAppend + Draft!
-  B70Recorded rec_df2_mblk_post_only[MAX_SLOTS + 1];   // Climb 5: Multi-slot Rollback + CtxAppend cleanup!
+  B70Recorded rec_df2_mblk_post_draft[MAX_SLOTS + 1];       // Climb 5: FUSED Multi-slot Rollback + CtxAppend + Draft!
+  B70Recorded rec_df2_mblk_post_draft_next[MAX_SLOTS + 1];  // Climb 61B: FUSED Multi-slot Rollback[C] + CtxAppend[C] + Draft[C-1, B_next]!
+  B70Recorded rec_df2_mblk_post_draft_n2[MAX_SLOTS + 1];    // Climb 62C: FUSED Multi-slot Rollback[C] + CtxAppend[C] + Draft[C-2, B_next] (2-slot finish!)
+  B70Recorded rec_df2_mblk_post_only[MAX_SLOTS + 1];        // Climb 5: Multi-slot Rollback + CtxAppend cleanup!
   B70Recorded rec_df2_mblk_init_draft[MAX_SLOTS + 1];  // Climb 11B: Batched C-slot initial DFlash2 draft!
   B70Recorded rec_multi[MAX_SLOTS + 1];         // C = 1..4 concurrent slots in 1 USB call!
   bool recorded_ready = false;
@@ -1125,13 +1128,13 @@ struct Qwen4Engine {
   int use_gr_up_32      = 0;      // Climb 13B A/B: 8x16Batched (512 threads) beats 32x16 (128 threads) by -1.48ms @ M32!
   int override_hc_mb    = 0;      // Climb 13C: Sweep toggle for 16x16Inj vs 32x16Inj!
   int use_xmx_router    = 1;      // Climb 14B: 2D-LSC XMX e_f16_32x16_inj (P_rt=16) + router_red_topk8_par (-0.55ms @ M32!)
-  int tail_opt          = 1;      // Climb 14B: Fill wasted zero-padded rows in draining tail (C=3->B5, C=5->B6, C=6->B5)
+  int tail_opt          = 0;      // Climb 61: 0=B=[8,8,6,6,4,4,4,4] (kills C6/C5 M=30 MoE stall -> C8 +10w & C4 509w!)
   int use_i8_dense      = 1;      // Climb 19: 1=2D-LSC W8A8 (32x32 @ M>16!), 4=hybrid, 3=I8G128, 2=Q8G128, 0=EXL3 K=8!
   int use_i8g128_16x32  = 1;      // Climb 16: 16x32 NT=2 tile for EsimdInt82DG128Gemm (-1.67ms/rnd @ M32!)
   int use_i8_16x32      = 1;      // Climb 16B: 16x32 NT=2 tile for EsimdInt82DGemm (W8A8 dense & DFlash2!)
   int use_i8_32x32      = 1;      // Climb 19: 32x32 NT=2 tile for M>16 (halves W_i8 DRAM @ C8 verify & prefill!)
   int use_q4_nt2        = 0;      // Climb 20: NT=1 Q4_G128 (15,520 thr) + transposed X_sc beats NT=2!
-  int use_q4_topk       = 1;      // Climb 40: Fused zero-VRAM 512B st.uc Q4_G128 Top-3 for M<=16 (C1/C2 win!), 15.5k-thr GEMM for M>16!
+  int use_q4_topk       = 3;      // Climb 61: 3=e_lm_q4_8 @ M<=8 (0-ULP C1 AL!) + e_q4g128_f16_*+EsimdTopk1F16 @ M>=9 (C2 401.5w, C4 509w!)
   int use_moe_fuse_norm = 0;      // Climb 41B A/B: 0 beats 1 by 1.5ms C8 trunk & 2.6ms C2 trunk (both 100% bit-exact)!
   int use_hc_split4     = 2;      // Climb 42: 4-stream split GR Up-Mix (512 thr @ M=8..32, 1x hc_up DRAM!) 2=8*M-WG red_am+quant_am (701.5w C8 / 311.2w C1!)
   int override_hc_sp4_mb = 0;     // Climb 42: Optional MB override for Split4 at M>16 (0=32x16Split4, 16=16x16Split4)
@@ -1162,6 +1165,8 @@ struct Qwen4Engine {
   int use_qsa_dense_fast  = 1;    // Climb 57B: LOCKED 1=use rec_verify_dense when prev_pos+M<=2048 (-30 full barriers/rnd on C1, keeps idx_k_pool 100% live!)
   int use_moe_sh_ovl_m8   = 1;    // Climb 57B: LOCKED 1=overlap sh_down_gemm||k_moe_swg & sh_down_red||kdn at M<=8 (40x/rnd C1, 0-ULP!)
   int use_moe_ovl_m8      = 2;    // Climb 58: LOCKED 2=MoE do_moe_ovl @ M>=2 (-40 full barriers/rnd on C1 -> -0.10ms/rnd, 0-ULP!); bit0 GDN regressed
+  int use_esimd_tk1_f16   = 1;    // Climb 59C: LOCKED 1=512B st.uc EsimdTopk1F16 (512 cands vs 3072 -> C4 500.08w / C8 745.39w!)
+  int use_fused_post_next = 1;    // Climb 61B: 1=fuse post[C]+draft[C-1,B_next] on single-slot finish (kills post_only + df2_draft_batch + dead-slot drafts!)
   int override_df2_pfc    = 0;    // Climb 57: optional override for df2.fc P in commit_and_df2_ctx
   int override_df2_pkv_ctx = 0;   // Climb 57: optional override for df2 k_proj/v_proj P in commit_and_df2_ctx
   bool hc_i8_ready      = false;  // Internal flag: emit_gr_mix already populated d_normed_q8 + d_normed_xsc for d_x_mixed!
@@ -1175,7 +1180,7 @@ struct Qwen4Engine {
   int override_moe_nt2_m8 = 1;    // Climb 24: compact 13.7KB ST_ONLY NT=2 MoE at M<=8 (C1 solo!)
   int override_moe_pgu8   = 4;    // Climb 26: MoE GU split-K=4 at M<=8 (lx=8!)
   int override_moe_pdn8   = 2;    // Climb 26 A/B: MoE DN split-K=2 at M<=8 (lx=8, matches exact Climb 25 C1 AL!)
-  int override_moe_lx8    = 0;    // Climb 39A: 0=adaptive (GU lx=4, DN lx=16 -> 0-ULP exact!)
+  int override_moe_lx8    = 4;    // Climb 62B: 4=lx=4 for BOTH GU & DN at M<=8 (-0.15ms/rnd DN, 0-ULP exact!)
   int override_i8_p_2k    = 4;    // Climb 22: Locked P=4 for N=2048 (100% 0-ULP bit-exact!)
   int override_i8_p_big   = 1;    // Climb 22: P=1 for N>=4096 (optimal everywhere!)
   int override_i8_p_512   = 8;    // Climb 22: Locked P=8 for N=512 (100% 0-ULP bit-exact!)
@@ -1204,11 +1209,17 @@ struct Qwen4Engine {
   int mblk_B_for_C(int C) const {
     if (C <= 1) return 8;
     if (C == 2) return std::min(8, std::max(2, b_c2));
-    if (C == 3 && tail_opt) return std::max(5, std::min(8, b_c4));
+    if (C == 3) {
+      if (tail_opt >= 2) return 8; // Climb 61: M=24 (same 1-M-block as C=4 B=6!) + K=7 + kills C=3->C=2 B-grow!
+      if (tail_opt == 1) return std::max(5, std::min(8, b_c4));
+      return std::min(8, std::max(2, b_c4));
+    }
     if (C <= 4) return std::min(8, std::max(2, b_c4));
-    if (tail_opt) {
+    if (tail_opt == 1 || tail_opt == 2) {
       if (C == 5) return 6;
       if (C == 6) return 5;
+    } else if (tail_opt == 3) {
+      if (C == 5) return 6;
     }
     return std::min(48 / C, std::max(2, b_c8));
   }
@@ -2063,6 +2074,8 @@ struct Qwen4Engine {
     if (const char *s = getenv("QW4_DF2_L0_OVL"))      use_df2_l0_ovl = atoi(s);
     if (const char *s = getenv("QW4_SKIP_FINAL_POST")) use_skip_final_post = atoi(s);
     if (const char *s = getenv("QW4_PF_PACK_H2D"))     use_pf_pack_h2d = atoi(s);
+    if (const char *s = getenv("QW4_ESIMD_TK1_F16"))   use_esimd_tk1_f16 = atoi(s);
+    if (const char *s = getenv("QW4_FUSED_POST_NEXT")) use_fused_post_next = atoi(s);
     if (const char *s = getenv("QW4_QSA_DENSE_FAST"))  use_qsa_dense_fast = atoi(s);
     if (const char *s = getenv("QW4_MOE_SH_OVL_M8"))   use_moe_sh_ovl_m8 = atoi(s);
     if (const char *s = getenv("QW4_MOE_OVL_M8"))      use_moe_ovl_m8 = atoi(s);
@@ -2467,6 +2480,7 @@ struct Qwen4Engine {
     e_q4g128_nt2_f16_8  = need_k("EsimdQ4G128Gemm8x32F16");
     e_q4g128_nt2_f16_16 = need_k("EsimdQ4G128Gemm16x32F16");
     e_q4g128_nt2_f16_32 = need_k("EsimdQ4G128Gemm32x32F16");
+    e_tk1_f16       = need_k("EsimdTopk1F16");
     e_q4g32_f16_8   = need_k("EsimdQ4G32Gemm8x32F16");
     e_q4g32_f16_16  = need_k("EsimdQ4G32Gemm16x32F16");
     e_q4g32_f16_32  = need_k("EsimdQ4G32Gemm32x32F16");
@@ -3093,7 +3107,7 @@ struct Qwen4Engine {
           uint32_t gx = nt32 * (uint32_t)((M + 31) / 32);
           dispatch_esimd(e_q4g32_f16_32, gx, 8u, ag, 8, 1);
         }
-      } else if (do_q4 && ((use_q4_topk == 1 && M <= 16) || (use_q4_topk >= 2 && M <= 32))) {
+      } else if (do_q4 && ((use_q4_topk == 3 && M <= 8) || (use_q4_topk == 1 && M <= 16) || (use_q4_topk == 2 && M <= 32))) {
         uint32_t m_stride = (uint32_t)((M + 31) & ~31);
         uint64_t aqxt[5] = {x_f16, x_i8, x_sc, (uint64_t)K_d, (uint64_t)m_stride};
         b70_batch_dispatch(b70, k_quant_i8_g128_xt, (uint32_t)(K_d / 128), (uint32_t)M, 1, 32, 1, 1, aqxt, 5, 1);
@@ -3149,14 +3163,21 @@ struct Qwen4Engine {
           dispatch_esimd(e_i8g128_f16_32, gx, 8u, ag, 8, 1);
         }
       }
-      uint64_t at1[4] = {d_part_dense, d_am_val, d_am_idx, (uint64_t)VOCAB};
-      b70_batch_dispatch(b70, k_tk1_f16, 32, (uint32_t)M, 1, 32, 1, 1, at1, 4, 1);
-      if (use_tk2_fast) {
-        uint64_t at2[4] = {d_am_val, d_am_idx, top32_dst, 3072ULL};
+      if (use_esimd_tk1_f16 && use_tk2_fast) {
+        uint64_t at1[5] = {d_part_dense, d_am_val, d_am_idx, (uint64_t)M, (uint64_t)VOCAB};
+        dispatch_esimd(e_tk1_f16, (uint32_t)(128 * M), 8u, at1, 5, 1);
+        uint64_t at2[4] = {d_am_val, d_am_idx, top32_dst, 512ULL};
         b70_batch_dispatch(b70, k_tk2_fast, (uint32_t)M, 1, 1, 32, 1, 1, at2, 4, flush_end);
       } else {
-        uint64_t at2[3] = {d_am_val, d_am_idx, top32_dst};
-        b70_batch_dispatch(b70, k_tk2, (uint32_t)M, 1, 1, 32, 1, 1, at2, 3, flush_end);
+        uint64_t at1[4] = {d_part_dense, d_am_val, d_am_idx, (uint64_t)VOCAB};
+        b70_batch_dispatch(b70, k_tk1_f16, 32, (uint32_t)M, 1, 32, 1, 1, at1, 4, 1);
+        if (use_tk2_fast) {
+          uint64_t at2[4] = {d_am_val, d_am_idx, top32_dst, 3072ULL};
+          b70_batch_dispatch(b70, k_tk2_fast, (uint32_t)M, 1, 1, 32, 1, 1, at2, 4, flush_end);
+        } else {
+          uint64_t at2[3] = {d_am_val, d_am_idx, top32_dst};
+          b70_batch_dispatch(b70, k_tk2, (uint32_t)M, 1, 1, 32, 1, 1, at2, 3, flush_end);
+        }
       }
       return;
     }
@@ -5785,6 +5806,45 @@ struct Qwen4Engine {
         }
         emit_df2_mblk_draft(C, B, SRAM_D2H);
         rec_df2_mblk_init_draft[C] = b70_batch_end_record(b70, 1);
+
+        // 5. Climb 61B/62C: FUSED Post[C, B] + Draft[C-1 or C-2, B_next] on 1-slot or 2-slot finish!
+        //    Eliminates post_only + df2_draft_batch round-trips on B-grow AND skips drafting finished slots!
+        if (C >= 2) {
+          int C_next = C - 1;
+          int B_next = mblk_B_for_C(C_next);
+          b70_batch_begin_record(b70);
+          {
+            uint64_t ap[8] = {SRAM_IN, d_slot_arr, d_pos_arr, d_prev_pos_arr, d_nacc_arr, d_df2_ids,
+                              (uint64_t)C, (uint64_t)B};
+            b70_batch_dispatch(b70, k_df2_prep_mblk, 1, 1, 1, 32, 1, 1, ap, 8, use_direct_sram ? 0 : 1);
+          }
+          emit_mblk_commit_and_df2_ctx(C, B, 1, false, false);
+          {
+            uint64_t ap2[8] = {SRAM_IN + 256ULL, d_slot_arr, d_pos_arr, d_prev_pos_arr, d_nacc_arr, d_df2_ids,
+                               (uint64_t)C_next, (uint64_t)B_next};
+            b70_batch_dispatch(b70, k_df2_prep_mblk, 1, 1, 1, 32, 1, 1, ap2, 8, 1);
+          }
+          emit_df2_mblk_draft(C_next, B_next, SRAM_D2H);
+          rec_df2_mblk_post_draft_next[C] = b70_batch_end_record(b70, 1);
+        }
+        if (C >= 3) {
+          int C_next = C - 2;
+          int B_next = mblk_B_for_C(C_next);
+          b70_batch_begin_record(b70);
+          {
+            uint64_t ap[8] = {SRAM_IN, d_slot_arr, d_pos_arr, d_prev_pos_arr, d_nacc_arr, d_df2_ids,
+                              (uint64_t)C, (uint64_t)B};
+            b70_batch_dispatch(b70, k_df2_prep_mblk, 1, 1, 1, 32, 1, 1, ap, 8, use_direct_sram ? 0 : 1);
+          }
+          emit_mblk_commit_and_df2_ctx(C, B, 1, false, false);
+          {
+            uint64_t ap2[8] = {SRAM_IN + 256ULL, d_slot_arr, d_pos_arr, d_prev_pos_arr, d_nacc_arr, d_df2_ids,
+                               (uint64_t)C_next, (uint64_t)B_next};
+            b70_batch_dispatch(b70, k_df2_prep_mblk, 1, 1, 1, 32, 1, 1, ap2, 8, 1);
+          }
+          emit_df2_mblk_draft(C_next, B_next, SRAM_D2H);
+          rec_df2_mblk_post_draft_n2[C] = b70_batch_end_record(b70, 1);
+        }
       }
     }
 
@@ -6781,7 +6841,9 @@ struct Qwen4Engine {
 
     int n_alive = 0;
     for (int ci = 0; ci < C; ++ci) if (!out_done_flags[ci]) ++n_alive;
-    const bool skip_draft_for_b_grow = (use_skip_tail_draft && n_alive > 0 && mblk_B_for_C(n_alive) > B);
+    const bool do_fused_next = (use_fused_post_next && !all_done &&
+                                ((C >= 2 && n_alive == C - 1) || (C >= 3 && n_alive == C - 2)));
+    const bool skip_draft_for_b_grow = (!do_fused_next && use_skip_tail_draft && n_alive > 0 && mblk_B_for_C(n_alive) > B);
 
     if (all_done || skip_draft_for_b_grow) {
       if (!(use_skip_final_post && all_done)) {
@@ -6796,6 +6858,59 @@ struct Qwen4Engine {
           if (!out_done_flags[ci]) out_next_drafts_c7[ci * 7] = -1;
         }
       }
+    } else if (do_fused_next) {
+      // Climb 61B/62C: Single-USB fused Commit[C, B] + Draft[C-1 or C-2, B_next] + overlapped Mac mini Engram prefetch!
+      int C_next = n_alive;
+      const B70Recorded *frec = (C_next == C - 1) ? &rec_df2_mblk_post_draft_next[C] : &rec_df2_mblk_post_draft_n2[C];
+      int B_next = mblk_B_for_C(C_next);
+      int K_next = B_next - 1;
+      int32_t din2[128] = {};
+      memcpy(din2, din, sizeof(din));
+      int alive_ci[MAX_SLOTS] = {};
+      int pf_sl[MAX_SLOTS], pf_nt[MAX_SLOTS];
+      int ai = 0;
+      for (int ci = 0; ci < C; ++ci) {
+        if (!out_done_flags[ci]) {
+          int sl = slot_ids[ci];
+          alive_ci[ai] = ci;
+          pf_sl[ai]    = sl;
+          pf_nt[ai]    = next_tok[ci];
+          din2[64 + 0 + ai]  = sl;
+          din2[64 + 8 + ai]  = slots[sl].pos;
+          din2[64 + 16 + ai] = prev_pos[ci];
+          din2[64 + 24 + ai] = nacc_arr[ci];
+          din2[64 + 32 + ai] = next_tok[ci];
+          ++ai;
+        }
+      }
+      din2[64 + 40] = DF2_MASK_ID;
+
+      dispatch_group_t pf_grp = dispatch_group_create();
+      const int *pf_sl_p = pf_sl, *pf_nt_p = pf_nt;
+      dispatch_group_async(pf_grp, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        ngram.prefetch_tokens(pf_sl_p, pf_nt_p, C_next);
+      });
+      int M_msk = C_next * K_next;
+      size_t d2h_b = (size_t)M_msk * (64 * 4 + DF2_SEL_RANK * 2);
+      uint8_t out_buf[MAX_MBLK_M * (64 * 4 + DF2_SEL_RANK * 2)];
+      double tpd0 = now_ms();
+      b70_sram_write_and_submit_rec_d2h(b70, 16, din2, sizeof(din2),
+                                        frec, out_buf, d2h_b, 30.0);
+      const int32_t  *t32 = (const int32_t *)out_buf;
+      const uint16_t *hp  = (const uint16_t *)(out_buf + (size_t)M_msk * 64 * 4);
+      for (int j = 0; j < C_next; ++j) {
+        int ci = alive_ci[j];
+        df2_select_walk_k(t32 + (j * K_next) * 64,
+                          hp + (j * K_next) * DF2_SEL_RANK,
+                          next_tok[ci], K_next, out_next_drafts_c7 + ci * 7);
+        for (int k = K_next; k < 7; ++k) out_next_drafts_c7[ci * 7 + k] = -1;
+      }
+      stats.ms_mtp_draft += now_ms() - tpd0;
+      dispatch_group_wait(pf_grp, DISPATCH_TIME_FOREVER);
+      dispatch_release(pf_grp);
+      stats.bytes_usb_h2d += sizeof(din2);
+      stats.bytes_usb_d2h += d2h_b;
+      stats.bytes_b70_vram += 560000000ULL;
     } else {
       // Climb 8A: Overlap Mac mini Engram prefetch for all C active anchor tokens during B70 DFlash2 draft!
       dispatch_group_t pf_grp = dispatch_group_create();
@@ -6822,6 +6937,7 @@ struct Qwen4Engine {
           df2_select_walk_k(t32 + (ci * K_d) * 64,
                             hp + (ci * K_d) * DF2_SEL_RANK,
                             next_tok[ci], K_d, out_next_drafts_c7 + ci * 7);
+          for (int k = K_d; k < 7; ++k) out_next_drafts_c7[ci * 7 + k] = -1;
         }
       }
       stats.ms_mtp_draft += now_ms() - tpd0;

@@ -360,7 +360,7 @@ class EngineServer:
             self.vision.ensure_loaded()
         self.vision_lock = threading.Lock()
 
-        self.tail_opt = int(os.environ.get("QW4_TAIL_OPT", "1"))
+        self.tail_opt = int(os.environ.get("QW4_TAIL_OPT", "0"))
         self.b_c2 = min(8, max(2, int(os.environ.get("QW4_B_C2", "8"))))
         self.b_c4 = min(8, max(2, int(os.environ.get("QW4_B_C4", "6"))))
         self.b_c8 = max(2, int(os.environ.get("QW4_B_C8", "4")))
@@ -488,15 +488,22 @@ class EngineServer:
             return 8
         if C == 2:
             return self.b_c2
-        if C == 3 and self.tail_opt:
-            return max(5, self.b_c4)
+        if C == 3:
+            if self.tail_opt >= 2:
+                return 8
+            if self.tail_opt == 1:
+                return max(5, self.b_c4)
+            return self.b_c4
         if C <= 4:
             return self.b_c4
-        if self.tail_opt:
+        if self.tail_opt in (1, 2):
             if C == 5:
                 return 6
             if C == 6:
                 return 5
+        elif self.tail_opt == 3:
+            if C == 5:
+                return 6
         return min(48 // C, self.b_c8)
 
     def _run_multi(self, reqs: List[GenRequest]):
@@ -712,7 +719,13 @@ class EngineServer:
                     if int(ndr_buf[base7]) < 0:
                         a.drafts = []
                     else:
-                        a.drafts = [int(ndr_buf[base7 + k]) for k in range(K_d)]
+                        dr_out = []
+                        for k in range(7):
+                            v = int(ndr_buf[base7 + k])
+                            if v < 0:
+                                break
+                            dr_out.append(v)
+                        a.drafts = dr_out
                     done = bool(od_buf[i]) or hit_eos or r.cancelled or (len(r.out_ids) >= r.max_tokens) or (a.pos + 9 >= stride)
                     if done:
                         r.finish_reason = "stop" if hit_eos else "length"

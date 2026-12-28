@@ -151,6 +151,7 @@ KERNELS = [
     "EsimdLmRedTopk32",
     "EsimdRouterPackCnt",
     "EsimdRouterPackGroups",
+    "EsimdTopk1F16",
 ]
 
 def main():
