@@ -182,7 +182,7 @@ const c1='#38bdf8', c2='#22c55e', c3='#f59e0b', c4='#a78bfa', c5='#f472b6', c6='
 
 function lineChart(svgId, labels, series, yMax, yTicks, refLines, fmt) {
   const svg = document.getElementById(svgId);
-  const W = 480, H = 245, pl = 46, pr = 30, pt = 18, pb = 28;
+  const W = 480, H = 245, pl = 46, pr = 42, pt = 18, pb = 28;
   const cw = W - pl - pr, ch = H - pt - pb;
   const xAt = i => pl + (i / (labels.length - 1)) * cw;
   const yAt = v => pt + ch - (v / yMax) * ch;
@@ -194,8 +194,10 @@ function lineChart(svgId, labels, series, yMax, yTicks, refLines, fmt) {
   }
   for (const rl of (refLines || [])) {
     const y = yAt(rl.y);
+    const rx = rl.right ? (W - pr - 2) : (pl + 6);
+    const anc = rl.right ? 'end' : 'start';
     s += `<line x1="${pl}" y1="${y}" x2="${W-pr}" y2="${y}" stroke="${rl.col}" stroke-width="1.2" stroke-dasharray="5,4" opacity="0.75"/>`;
-    s += `<text x="${pl+6}" y="${y-4}" fill="${rl.col}" font-size="9.2" text-anchor="start" font-family="monospace">${rl.lbl}</text>`;
+    s += `<text x="${rx}" y="${y-4}" fill="${rl.col}" font-size="9.2" text-anchor="${anc}" font-family="monospace">${rl.lbl}</text>`;
   }
   labels.forEach((lb, i) => {
     s += `<text x="${xAt(i)}" y="${H-8}" fill="${cMu}" font-size="9.2" text-anchor="middle">${lb}</text>`;
@@ -206,9 +208,9 @@ function lineChart(svgId, labels, series, yMax, yTicks, refLines, fmt) {
     if (pts.length > 1) s += `<polyline fill="none" stroke="${ser.col}" stroke-width="2.3" points="${pts.map(p=>p[0]+','+p[1]).join(' ')}"/>`;
     pts.forEach(([x, y, v], idx) => {
       s += `<circle cx="${x}" cy="${y}" r="3.1" fill="${ser.col}"/>`;
-      if (idx === pts.length - 1 || (idx === 0 && !ser.lastOnly)) {
+      if (idx === pts.length - 1) {
         const lbl = fmt ? fmt(v) : Math.round(v);
-        s += `<text x="${x}" y="${y+(ser.dy||-7)}" fill="${ser.col}" font-size="9.5" font-weight="700" text-anchor="middle" font-family="monospace">${lbl}</text>`;
+        s += `<text x="${x+7}" y="${y+(ser.dy!==undefined?ser.dy:3)}" fill="${ser.col}" font-size="9.5" font-weight="700" text-anchor="start" font-family="monospace">${lbl}</text>`;
       }
     });
   }
@@ -216,24 +218,24 @@ function lineChart(svgId, labels, series, yMax, yTicks, refLines, fmt) {
 }
 
 lineChart('chart-dec', ['S1','4B','8A','12A','20','32B','48F','62C','70B','80'], [
-  { col: c4, vals: [null, null, 323.7, 498.0, 629.5, 677.7, 729.8, 748.4, 753.5, 758.7], dy: -8, lastOnly: true },
-  { col: c1, vals: [115.6, 138.1, 238.2, 328.4, 410.6, 440.3, 480.3, 507.4, 512.1, 515.3], dy: -8 },
-  { col: c5, vals: [69.3, 79.7, 257.6, 286.3, 307.9, 353.1, 390.0, 399.5, 402.0, 406.6], dy: -7, lastOnly: true },
-  { col: c2, vals: [null, 129.7, 197.9, 232.9, 239.8, 265.2, 329.5, 337.3, 336.2, 339.6], dy: -7, lastOnly: true },
-  { col: c3, vals: [null, 102.7, 198.6, 191.5, 235.8, 221.9, 275.8, 280.5, 281.6, 283.4], dy: 14, lastOnly: true },
-  { col: c6, vals: [63.9, 78.3, 112.7, 113.0, 133.3, 153.0, 190.5, 193.6, 195.1, 195.7], dy: 14, lastOnly: true },
+  { col: c4, vals: [null, null, 323.7, 498.0, 629.5, 677.7, 729.8, 748.4, 753.5, 758.7], dy: 3 },
+  { col: c1, vals: [115.6, 138.1, 238.2, 328.4, 410.6, 440.3, 480.3, 507.4, 512.1, 515.3], dy: 3 },
+  { col: c5, vals: [69.3, 79.7, 257.6, 286.3, 307.9, 353.1, 390.0, 399.5, 402.0, 406.6], dy: 3 },
+  { col: c2, vals: [null, 129.7, 197.9, 232.9, 239.8, 265.2, 329.5, 337.3, 336.2, 339.6], dy: 3 },
+  { col: c3, vals: [null, 102.7, 198.6, 191.5, 235.8, 221.9, 275.8, 280.5, 281.6, 283.4], dy: 3 },
+  { col: c6, vals: [63.9, 78.3, 112.7, 113.0, 133.3, 153.0, 190.5, 193.6, 195.1, 195.7], dy: 3 },
 ], 820, [0, 200, 400, 600, 800], [
   { y: 600, col: c4, lbl: 'C8 goal 600' },
   { y: 400, col: c1, lbl: 'C4 goal 400' },
-  { y: 100, col: c6, lbl: 'C1 Prose 100' }
+  { y: 100, col: c6, lbl: 'C1 Prose goal 100', right: true }
 ]);
 
 lineChart('chart-pf', ['S1','2B','4B','8A','15','20','48F','62C','70B','80'], [
-  { col: c2, vals: [404, 1090, 1969, 2590, 3537, 3762, 3632, 3678, 4169, 4303], dy: -8 },
-  { col: c1, vals: [379, 866, 1274, 2476, 3211, 3533, 3408, 3446, 3896, 4018], dy: 14, lastOnly: true },
-  { col: c4, vals: [null, null, null, null, null, 3414, 3291, 3330, 3751, 3866], dy: 14, lastOnly: true },
+  { col: c2, vals: [404, 1090, 1969, 2590, 3537, 3762, 3632, 3678, 4169, 4303], dy: 0 },
+  { col: c1, vals: [379, 866, 1274, 2476, 3211, 3533, 3408, 3446, 3896, 4018], dy: 3 },
+  { col: c4, vals: [null, null, null, null, null, 3414, 3291, 3330, 3751, 3866], dy: 9 },
 ], 4600, [0, 1000, 2000, 3000, 4000], [
-  { y: 1000, col: c3, lbl: 'Prefill goal 1,000 tok/s' }
+  { y: 1000, col: c3, lbl: 'Prefill goal 1,000 tok/s', right: true }
 ], v => v >= 1000 ? (v/1000).toFixed(1)+'k' : String(Math.round(v)));
 
 (function drawWarmCold() {
