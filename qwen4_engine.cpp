@@ -1062,6 +1062,7 @@ struct Qwen4Engine {
   // Pre-recorded ALL-40-LAYER B70 Mega-Batches! (1 single USB call per step!)
   B70Recorded rec_m1;
   B70Recorded rec_verify[MAX_VERIFY_M + 1];     // M = 2..MAX_VERIFY_M (includes ckpt save!)
+  B70Recorded rec_verify_dense;                 // Climb 57B: M=DF2_BLK fast dense QSA verify for pos+M<=2048 (-30 barriers/rnd, 0-ULP, 1M-safe!)
   B70Recorded rec_ckpt_replay[MAX_VERIFY_M + 1]; // n_acc = 1..MAX_VERIFY_M (zero-copy in-place commit!)
   B70Recorded rec_mtp_draft[MAX_MTP_K + 1];     // K = 1..MAX_MTP_K (first draft chain after prefill)
   B70Recorded rec_mtp_post[MAX_VERIFY_M + 1];   // n_acc = 1..MAX_VERIFY_M (fallback post-verify catchup)
@@ -1155,6 +1156,14 @@ struct Qwen4Engine {
   int use_moe_overlap    = 3;     // Climb 55: 3=0-ULP GDN/MoE wave overlap @ M>=9 (fops||k_quant, rt_red||sh_gu, sh_dn||swg, sh_red||kdn -> -40 barriers/rnd!)
   int use_direct_sram    = 1;     // Climb 55: 1=0-ULP direct SRAM_D2H output + DFlash2 prep||quant_am & qknr||emb_k6 (-4 barriers + zero k_copy_i32!)
   int use_skip_tail_draft = 1;    // Climb 55: 1=skip wasted DFlash2 draft in step_multi_df2 when concurrency drop increases B (0-ULP exact!)
+  int use_df2_l0_ovl      = 1;    // Climb 57B: LOCKED 1=overlap k_emb_k6 (Wave 2a) + L0.in_ln_p1 (Wave 4 || 5x qknr), 0-ULP!
+  int use_skip_final_post = 1;    // Climb 57A: LOCKED 1=skip wasted final rec_df2_post / rec_df2_mblk_post_only when all_done==true (0-ULP!)
+  int use_pf_pack_h2d     = 1;    // Climb 57A: LOCKED 1=pack 5 H2Ds in prefill_batch_short + async R0 Engram prefetch + 512B align sram_pkt (-2ms pf, 0-ULP!)
+  int use_qsa_dense_fast  = 1;    // Climb 57B: LOCKED 1=use rec_verify_dense when prev_pos+M<=2048 (-30 full barriers/rnd on C1, keeps idx_k_pool 100% live!)
+  int use_moe_sh_ovl_m8   = 1;    // Climb 57B: LOCKED 1=overlap sh_down_gemm||k_moe_swg & sh_down_red||kdn at M<=8 (40x/rnd C1, 0-ULP!)
+  int use_moe_ovl_m8      = 2;    // Climb 58: LOCKED 2=MoE do_moe_ovl @ M>=2 (-40 full barriers/rnd on C1 -> -0.10ms/rnd, 0-ULP!); bit0 GDN regressed
+  int override_df2_pfc    = 0;    // Climb 57: optional override for df2.fc P in commit_and_df2_ctx
+  int override_df2_pkv_ctx = 0;   // Climb 57: optional override for df2 k_proj/v_proj P in commit_and_df2_ctx
   bool hc_i8_ready      = false;  // Internal flag: emit_gr_mix already populated d_normed_q8 + d_normed_xsc for d_x_mixed!
   int  hc_head_am_n     = 128;    // Internal count of precomputed amax blocks in d_head_am (128 for Batched, 8 for Split4)!
   int use_fast_am       = 1;      // Climb 20: High-occupancy 256..1024-WG amax+quant for I8_DENSE=1 (100% bit-exact!)
@@ -2051,6 +2060,14 @@ struct Qwen4Engine {
     if (const char *s = getenv("QW4_MOE_OVERLAP"))   use_moe_overlap = atoi(s);
     if (const char *s = getenv("QW4_DIRECT_SRAM"))   use_direct_sram = atoi(s);
     if (const char *s = getenv("QW4_SKIP_TAIL_DRAFT")) use_skip_tail_draft = atoi(s);
+    if (const char *s = getenv("QW4_DF2_L0_OVL"))      use_df2_l0_ovl = atoi(s);
+    if (const char *s = getenv("QW4_SKIP_FINAL_POST")) use_skip_final_post = atoi(s);
+    if (const char *s = getenv("QW4_PF_PACK_H2D"))     use_pf_pack_h2d = atoi(s);
+    if (const char *s = getenv("QW4_QSA_DENSE_FAST"))  use_qsa_dense_fast = atoi(s);
+    if (const char *s = getenv("QW4_MOE_SH_OVL_M8"))   use_moe_sh_ovl_m8 = atoi(s);
+    if (const char *s = getenv("QW4_MOE_OVL_M8"))      use_moe_ovl_m8 = atoi(s);
+    if (const char *s = getenv("QW4_DF2_PFC"))         override_df2_pfc = atoi(s);
+    if (const char *s = getenv("QW4_DF2_PKV_CTX"))     override_df2_pkv_ctx = atoi(s);
     if (const char *s = getenv("QW4_FAST_AM"))       use_fast_am = atoi(s);
     if (const char *s = getenv("QW4_MOE_PGU32"))     override_moe_pgu32 = atoi(s);
     if (const char *s = getenv("QW4_MOE_GU_NT2"))    override_moe_gu_nt2 = atoi(s);
@@ -2076,6 +2093,7 @@ struct Qwen4Engine {
     if (const char *s = getenv("QW4_DF2_PQ"))        override_df2_pq = atoi(s);
     if (const char *s = getenv("QW4_DF2_PDN"))       override_df2_pdn = atoi(s);
     if (const char *s = getenv("QW4_DF2_PKV"))       override_df2_pkv = atoi(s);
+    if (const char *s = getenv("QW4_DF2_PGU"))       override_df2_pgu = atoi(s);
 
     // 1. Open B70 over Chestnut USB4
     b70 = b70_open(libusb_path, 1);
@@ -3250,8 +3268,8 @@ struct Qwen4Engine {
         if (use_head_am && hc_i8_ready && ops[0].x_f16 == d_x_mixed && K_d == H_DIM) {
           hc_i8_ready = false; // Climb 42: Already quantized by fused gr_up_split4_red_f16_i8!
         } else {
-          // Climb 55: Overlap FP16 fops (in_a||in_b in GDN!) with k_quant_i8_am128 @ M>=9 (read-only d_x_mixed, 0-ULP!)
-          if (use_moe_overlap > 0 && M >= 9 && n_fops > 0) {
+          // Climb 55/58B: Overlap FP16 fops (in_a||in_b in GDN!) with k_quant_i8_am128 (read-only d_x_mixed, 0-ULP!)
+          if (use_moe_overlap > 0 && (M >= 9 || ((use_moe_ovl_m8 & 1) && M >= 2)) && n_fops > 0) {
             for (int i = 0; i < n_fops; ++i) {
               emit_f16_mat(fops[i].W_va, fops[i].X_va, fops[i].Y_va,
                            fops[i].M, fops[i].K_dim, fops[i].N_out, fops[i].scale, fops[i].act_mode,
@@ -3842,7 +3860,7 @@ struct Qwen4Engine {
   // Emit QSA Full Attention Sublayer (10 trunk layers + MTP Layer 0!)
   void emit_qsa(const LayerVA &L, int M, bool is_prefill, bool is_multi,
                 uint64_t pos_ptr_va, uint64_t pos_3d_va, int pos_add, int kv_base,
-                int kv_ring_mask, bool run_indexer, int mblk_C = 0, int mblk_B = 1) {
+                int kv_ring_mask, bool run_indexer, int mblk_C = 0, int mblk_B = 1, bool skip_sparse_idx = false) {
     const QsaVA &Q = L.qsa;
     int pq  = (M == 1) ? P_m1_qkv : ((M <= 16) ? P_ver_qkv : ((M <= 32) ? 2 : 1));
     int pkv = (M == 1) ? P_m1_kv  : ((M <= 16) ? 8 : ((M <= 32) ? 16 : ((M <= 48) ? 4 : 1)));
@@ -3912,7 +3930,7 @@ struct Qwen4Engine {
         uint64_t aiq[7] = {d_qsa_idx_qk, Q.idx_qln, d_qsa_idx_q, Q.idx_raw_k, pos_ptr_va, pos_3d_va, (uint64_t)pos_add};
         b70_batch_dispatch(b70, k_idx_qk, IDX_QH + 1, (uint32_t)M, 1, 32, 1, 1, aiq, 7, 1);
         uint64_t aip[7] = {Q.idx_raw_k, Q.idx_kln, Q.idx_k_pool, pos_ptr_va, (uint64_t)pos_add, (uint64_t)M, 0ULL};
-        b70_batch_dispatch(b70, k_idx_pool, (uint32_t)((M + 3) / 4 + 1), 1, 1, 32, 1, 1, aip, 7, 1);
+        b70_batch_dispatch(b70, k_idx_pool, (uint32_t)((M + 3) / 4 + 1), 1, 1, 32, 1, 1, aip, 7, skip_sparse_idx ? 0 : 1);
       }
 
       if (is_prefill && M > 8 && kv_ring_mask == 0) {
@@ -3959,7 +3977,7 @@ struct Qwen4Engine {
         }
       } else {
         // Decode / Verify / MTP (M = 1..8) -> Split-KV Hardware dp4a QSA Attention!
-        int sp = (run_indexer && use_sparse_qsa && kv_ring_mask == 0) ? 1 : 0;
+        int sp = (run_indexer && use_sparse_qsa && kv_ring_mask == 0 && !skip_sparse_idx) ? 1 : 0;
         if (sp) {
           uint64_t ais[6] = {d_qsa_idx_q, Q.idx_k_pool, d_qsa_scores, pos_ptr_va, (uint64_t)pos_add, (uint64_t)max_blocks};
           b70_batch_dispatch(b70, k_idx_sc, 64, (uint32_t)M, 1, 32, 1, 1, ais, 6, 1);
@@ -4025,7 +4043,8 @@ struct Qwen4Engine {
        fuse_shg ? L.shared_gate : 0ULL, fuse_shg ? part_shg : 0ULL},
       {L.shared_gate, d_x_mixed, d_sh_gate,   M, H_DIM, 1,        1.0f, 0, 0ULL, 0ULL},
     };
-    const bool do_moe_ovl = (use_moe_overlap > 0 && M >= 9 && M <= 64 && !use_rt_pack_1wg && !fuse_shg &&
+    const bool do_moe_ovl = (use_moe_overlap > 0 && (M >= 9 || ((use_moe_ovl_m8 & 2) && M >= 2 && use_rt_m8 >= 1)) && M <= 64 &&
+                             !use_rt_pack_1wg && !fuse_shg && !use_fused_moe_m8 &&
                              L.sh_gate.i8_mode == 1 && L.sh_up.i8_mode == 1 && !hc_i8_ready);
     if (!do_moe_ovl) {
       // 1. True concurrent Router || SharedGate || Shared Gate+Up!
@@ -4254,6 +4273,7 @@ struct Qwen4Engine {
           b70_batch_dispatch(b70, k_rt_par, 1, (uint32_t)M, 1, 32, 1, 1, arp, 4, 1);
         }
 
+        const bool m8_sh_ovl = (use_moe_sh_ovl_m8 && M <= 8 && !sh_vnni && !use_rt_pack_1wg && !use_fused_moe_m8);
         if (use_rt_pack_1wg && M <= 32) {
           // Climb 15B: Fused ZERO-BARRIER 1-WG Register Packer || sh_swiglu -> sh_down || hadg_dual -> sh_red || MoE_GU!
           emit_sh_swiglu(sh_mp, 0);
@@ -4282,7 +4302,7 @@ struct Qwen4Engine {
           else
             b70_batch_dispatch(b70, k_rt_cnt, 8, 1, 1, 32, 1, 1, arc, 4, 1);
 
-          emit_sh_down_gemm(sh_mp, sh_vnni, 0);
+          if (!m8_sh_ovl) emit_sh_down_gemm(sh_mp, sh_vnni, 0);
           uint64_t apk[11] = {d_rt_eids, d_rt_ws, d_exp_map, d_grp_eid, d_grp_toks, d_grp_ws, d_grp_cnt,
                               d_n_grps, d_tok_slots, (uint64_t)M, (uint64_t)mb_max};
           if (use_esimd_rt_pack && M <= 64)
@@ -4290,7 +4310,7 @@ struct Qwen4Engine {
           else
             b70_batch_dispatch(b70, k_rt_pack, 8, 1, 1, 32, 1, 1, apk, 11, 1);
 
-          emit_sh_down_red(0);
+          if (!m8_sh_ovl) emit_sh_down_red(0);
           uint64_t ahd[9] = {d_x_mixed, L.exp_pool, d_grp_eid, d_grp_toks, d_grp_cnt, d_xh_gu,
                              d_n_grps, 0ULL, (uint64_t)mb_max};
           if (((use_esimd_moe_glue & 1) && mb_max == 8) || ((use_esimd_moe_glue & 8) && mb_max == 16))
@@ -4310,6 +4330,7 @@ struct Qwen4Engine {
           uint32_t gu_tot = (uint32_t)((32 / nt_gu) * 2 * p_gu * max_G);
           uint32_t gu_lx  = (uint32_t)((req_gu_lx > 1 && (gu_tot % (uint32_t)req_gu_lx) == 0u) ? req_gu_lx : 1);
           b70_batch_dispatch(b70, kgu, gu_tot / gu_lx, 1, 1, gu_lx, 1, 1, agu, 8, 1);
+          if (m8_sh_ovl) emit_sh_down_gemm(sh_mp, false, 0);
           uint64_t asw[9] = {d_part_gu, L.exp_pool, d_grp_eid, d_grp_cnt, d_xh_d,
                              d_n_grps, 0ULL, (uint64_t)p_gu, (uint64_t)mb_max};
           if ((use_esimd_moe_glue & 2) && mb_max == 8)
@@ -4317,6 +4338,7 @@ struct Qwen4Engine {
           else
             b70_batch_dispatch(b70, k_moe_swg, FF_DIM / 128, (uint32_t)max_G, 1, 32, 1, 1, asw, 9, 1);
         }
+        if (m8_sh_ovl) emit_sh_down_red(0);
         uint64_t adn[8] = {d_xh_d, L.exp_pool, d_grp_eid, d_grp_cnt, d_part_d, d_n_grps, 0ULL, (uint64_t)p_dn};
         uint32_t dn_tot = (uint32_t)((128 / nt_dn) * p_dn * max_G);
         uint32_t dn_lx  = (uint32_t)((req_dn_lx_eff > 1 && (dn_tot % (uint32_t)req_dn_lx_eff) == 0u) ? req_dn_lx_eff : 1);
@@ -4368,7 +4390,7 @@ struct Qwen4Engine {
   // Emit ONE Complete Layer (l = 0..39)
   void emit_layer(int l, int M, int slot, bool is_prefill, bool is_multi, bool save_replay,
                   uint64_t pos_ptr_va, uint64_t pos_3d_va, int pos_add, int kv_base,
-                  int mblk_C = 0, int mblk_B = 1, bool mblk_wr = false) {
+                  int mblk_C = 0, int mblk_B = 1, bool mblk_wr = false, bool skip_sparse_idx = false) {
     if (l == 1) emit_ple(M, slot, is_multi, save_replay, mblk_C, mblk_B, mblk_wr);
     const LayerVA &L = layers[l];
     const bool prev_moe_fused = (use_moe_fuse_norm && M > 1 && l >= 2 && use_q8_hc == 4 && L.attn_hc.down.sc != 0);
@@ -4390,7 +4412,7 @@ struct Qwen4Engine {
       emit_gdn(L, M, slot, is_prefill, is_multi, save_replay, mblk_C, mblk_B, mblk_wr);
     } else {
       emit_qsa(L, M, is_prefill, is_multi, pos_ptr_va, pos_3d_va, pos_add, kv_base, 0,
-               !is_multi && mblk_C == 0, mblk_C, mblk_B);
+               !is_multi && mblk_C == 0, mblk_C, mblk_B, skip_sparse_idx);
     }
     // Fused Attn residual apply + MLP HC RMSNorm (and optional INT8 quant for Native INT8 XMX HC!)
     if (L.mlp_hc.down.sc != 0 && use_q8_hc == 4) {
@@ -4751,7 +4773,8 @@ struct Qwen4Engine {
   }
 
   // Climb 14A: Multi-Slot DFlash2 Block Draft (full occupancy p_q=4, p_dn=8, p_kv=8 -> kills 6% occupancy stall!)
-  void emit_df2_mblk_draft(int C, int B, uint64_t SRAM_D2H, bool interleave_gdn_commit = false, bool skip_emb = false) {
+  void emit_df2_mblk_draft(int C, int B, uint64_t SRAM_D2H, bool interleave_gdn_commit = false,
+                           bool skip_emb = false, bool skip_l0_inln_p1 = false) {
     int M = C * B;
     int p_q  = (override_df2_pq  > 0) ? override_df2_pq  : 4;
     int p_kv = (override_df2_pkv > 0) ? override_df2_pkv : 8;
@@ -4797,7 +4820,12 @@ struct Qwen4Engine {
       const Df2LayerVA &DL = df2.L[l];
       emit_gdn_commits(2);
       if (l == 0) {
-        emit_df2_rmsnorm(d_df2_h16, DL.in_ln, d_df2_h16_b, d_df2_res, 0, M);
+        if (skip_l0_inln_p1 && use_q8_df2 == 2 && use_df2_fast_am) {
+          uint64_t a2[6] = {d_df2_res, DL.in_ln, d_head_am, d_df2_h16_b, d_normed_q8, d_normed_xsc};
+          b70_batch_dispatch(b70, k_df2_rmsnorm_from_ss_i8, 8, (uint32_t)M, 1, 32, 1, 1, a2, 6, 1);
+        } else {
+          emit_df2_rmsnorm(d_df2_h16, DL.in_ln, d_df2_h16_b, d_df2_res, 0, M);
+        }
       }
       {
         uint64_t c_dst = (p_kv == 1) ? d_df2_coef : d_part_dense;
@@ -4901,7 +4929,8 @@ struct Qwen4Engine {
   }
 
   // Climb 21/22C: Solo DFlash2 8-Token Parallel Block Forward (fuse_hi: qknr_p + fin_conv_p; fuse_lo: conv/norm!)
-  void emit_df2_block_draft(uint64_t SRAM_D2H, int interleave_gdn_na = 0, bool skip_emb = false) {
+  void emit_df2_block_draft(uint64_t SRAM_D2H, int interleave_gdn_na = 0,
+                            bool skip_emb = false, bool skip_l0_inln_p1 = false) {
     int p_q  = (override_df2_pq  > 0) ? override_df2_pq  : 4;
     int p_kv = (override_df2_pkv > 0) ? override_df2_pkv : 8;
     int p_dn = (override_df2_pdn > 0) ? override_df2_pdn : 8;
@@ -4945,7 +4974,12 @@ struct Qwen4Engine {
       emit_gdn_commits(2);
       // 1. Input RMSNorm (Layer 0 also copies FP16 embed -> FP32 d_df2_res! Layers 1..4 fused into prev conv_norm!)
       if (l == 0) {
-        emit_df2_rmsnorm(d_df2_h16, DL.in_ln, d_df2_h16_b, d_df2_res, 0, DF2_BLK);
+        if (skip_l0_inln_p1 && use_q8_df2 == 2 && use_df2_fast_am) {
+          uint64_t a2[6] = {d_df2_res, DL.in_ln, d_head_am, d_df2_h16_b, d_normed_q8, d_normed_xsc};
+          b70_batch_dispatch(b70, k_df2_rmsnorm_from_ss_i8, 8, DF2_BLK, 1, 32, 1, 1, a2, 6, 1);
+        } else {
+          emit_df2_rmsnorm(d_df2_h16, DL.in_ln, d_df2_h16_b, d_df2_res, 0, DF2_BLK);
+        }
       }
       // 2. Attention Conv Prepare (high-occupancy FAST_AM!)
       {
@@ -5146,7 +5180,7 @@ struct Qwen4Engine {
       b70_batch_dispatch(b70, k_copy_u4, 1, 1, 1, 32, 1, 1, az, 3, 1);
     };
 
-    auto record_trunk = [&](int M, bool save_replay) -> B70Recorded {
+    auto record_trunk = [&](int M, bool save_replay, bool skip_sparse_idx = false) -> B70Recorded {
       b70_batch_begin_record(b70);
       // Climb 10A: Zero-copy read-only verify -> NO emit_ckpt_save()! (-120 MiB solo, -960 MiB C8!)
       // Unpack SRAM_IN: +0 pos_base (i32), +4 tok_ids[8] (i32), +40 rope_delta (i32), +64 ple_emb_f16[M, 2048]
@@ -5162,7 +5196,7 @@ struct Qwen4Engine {
         b70_batch_dispatch(b70, k_copy_u4, (n_ple_u4 + 31u) / 32u, 1, 1, 32, 1, 1, apl, 3, 1);
       }
       for (int l = 0; l < N_LAYERS; ++l)
-        emit_layer(l, M, 0, false, false, save_replay, d_pos_dev, 0ULL, 0, 0);
+        emit_layer(l, M, 0, false, false, save_replay, d_pos_dev, 0ULL, 0, 0, 0, 1, false, skip_sparse_idx);
 
       // Save pre-collapse streams for MTP!
       if (mtp.present) {
@@ -5186,6 +5220,7 @@ struct Qwen4Engine {
 
     rec_m1 = record_trunk(1, false);
     for (int m = 2; m <= MAX_VERIFY_M; ++m) rec_verify[m] = record_trunk(m, true);
+    if (df2.present) rec_verify_dense = record_trunk(DF2_BLK, true, true);
 
     // Pre-record Multi-Slot C=1..8 Decode Mega-Batches (SRAM_IN: +0 slot[8], +32 pos[8], +64 kv_base[8], +96 tok_ids[8], +128 ple[C,2048])
     for (int C = 1; C <= MAX_SLOTS; ++C) {
@@ -5261,12 +5296,18 @@ struct Qwen4Engine {
       }
     };
 
-    // Climb 10A/11B/22A: Overlapped Solo PLE+Direct 30xGDN Commit || DFlash2 CtxAppend!
-    auto emit_solo_commit_and_df2_ctx = [&](int na, uint64_t pos_ptr_va, int flush_end, bool defer_gdn_delta = false) {
+    // Climb 10A/11B/22A/57: Overlapped Solo PLE+Direct 30xGDN Commit || DFlash2 CtxAppend!
+    auto emit_solo_commit_and_df2_ctx = [&](int na, uint64_t pos_ptr_va, int flush_end, bool defer_gdn_delta = false, bool for_draft = false) {
       const bool fuse_lo = (use_df2_fused_red == 1);
       const bool fuse_hi = (use_df2_fused_red >= 1);
+      int p_fc = (override_df2_pfc > 0) ? override_df2_pfc : 4;
+      int p_kv = (override_df2_pkv_ctx > 0) ? override_df2_pkv_ctx : 8;
       int eff_gdn_lx = (gdn_lx > 0) ? gdn_lx : 8;
-    uint32_t glx = (uint32_t)((eff_gdn_lx > 1 && (32 % eff_gdn_lx) == 0) ? eff_gdn_lx : 1);
+      uint32_t glx = (uint32_t)((eff_gdn_lx > 1 && (32 % eff_gdn_lx) == 0) ? eff_gdn_lx : 1);
+      const bool zc = (use_gdn_bf16_s != 0 && use_gdn_zc_commit != 0);
+      const bool split_w13 = (zc && !defer_gdn_delta && df2_intl_gdn == 2);
+      auto tmp_qkv_va = [&](int gi) -> uint64_t { return d_part_d + (uint64_t)gi * (256ULL << 10); };
+
       emit_df2_quant_x(d_df2_taps, na, 5 * H_DIM);
       // Wave 1: k_ple_rep + 30x k_gdn_cadv (+ first 15x direct GDN commit when split!) || df2.fc -> 1 barrier!
       {
@@ -5274,11 +5315,6 @@ struct Qwen4Engine {
         b70_batch_dispatch(b70, k_ple_rep, HC_DIM / 32, 1, 1, 32, 1, 1, ap, 4, 0);
       }
       int g_idx = 0;
-      const bool zc = (use_gdn_bf16_s != 0 && use_gdn_zc_commit != 0);
-      const bool split_w13 = (zc && !defer_gdn_delta && df2_intl_gdn == 2);
-      // Climb 32B: At C1 solo (na<=8), all 30 tmp_qkv_c take only <=4.5MiB << 18MB L2 -> keep 1-shot Wave 1 + Wave 3
-      //            (eliminates Wave 2a/2b barrier serialization -> -0.20ms/rnd C1 draft, 100% bit-exact!)
-      auto tmp_qkv_va = [&](int gi) -> uint64_t { return d_part_d + (uint64_t)gi * (256ULL << 10); };
       for (int l = 0; l < N_LAYERS; ++l) {
         if (layers[l].is_qsa) continue;
         const GdnVA &G = layers[l].gdn;
@@ -5300,10 +5336,15 @@ struct Qwen4Engine {
         }
         ++g_idx;
       }
-      emit_df2_f16(df2.fc, d_df2_taps, d_part_dense, na, 5 * H_DIM, H_DIM, 4, 1, true);
+      emit_df2_f16(df2.fc, d_df2_taps, d_part_dense, na, 5 * H_DIM, H_DIM, p_fc, 1, true);
 
-      // Wave 2: df2.fc reduce -> df2_rmsnorm (+i8) -> 1 barrier!
-      emit_df2_rmsnorm_p(d_part_dense, d_part_dense + (16ULL << 20), df2.hidden_norm, d_df2_ctx, na, 4, fuse_lo);
+      // Wave 2: df2.fc reduce -> df2_rmsnorm (+i8) (+ optional k_emb_k6 overlap!) -> 1 barrier!
+      const bool do_l0_ovl = (use_df2_l0_ovl && for_draft && use_direct_sram && fuse_hi && use_q8_df2 == 2 && use_df2_fast_am);
+      if (do_l0_ovl) {
+        uint64_t ae[6] = {emb_trellis, emb_signs, d_df2_ids, d_df2_h16, 0ULL, (uint64_t)DF2_BLK};
+        b70_batch_dispatch(b70, k_emb_k6, 8, (uint32_t)DF2_BLK, 1, 32, 1, 1, ae, 6, 0);
+      }
+      emit_df2_rmsnorm_p(d_part_dense, d_part_dense + (16ULL << 20), df2.hidden_norm, d_df2_ctx, na, p_fc, fuse_lo);
 
       // Wave 3: all 30x direct GDN commits || 5x (k_proj + v_proj) -> 1 barrier!
       if (!defer_gdn_delta) {
@@ -5330,16 +5371,20 @@ struct Qwen4Engine {
       for (int l = 0; l < DF2_LAYERS; ++l) {
         uint64_t pk = d_part_dense + (uint64_t)(l * 2 + 0) * (1ULL << 20);
         uint64_t pv = d_part_dense + (uint64_t)(l * 2 + 1) * (1ULL << 20);
-        emit_df2_f16(df2.L[l].k_proj, d_df2_ctx, pk, na, H_DIM, 256, 8, 0, true);
-        emit_df2_f16(df2.L[l].v_proj, d_df2_ctx, pv, na, H_DIM, 256, 8, (l == DF2_LAYERS - 1) ? 1 : 0, true);
+        emit_df2_f16(df2.L[l].k_proj, d_df2_ctx, pk, na, H_DIM, 256, p_kv, 0, true);
+        emit_df2_f16(df2.L[l].v_proj, d_df2_ctx, pv, na, H_DIM, 256, p_kv, (l == DF2_LAYERS - 1) ? 1 : 0, true);
       }
       if (fuse_hi) {
         for (int l = 0; l < DF2_LAYERS; ++l) {
           uint64_t pk = d_part_dense + (uint64_t)(l * 2 + 0) * (1ULL << 20);
           uint64_t pv = d_part_dense + (uint64_t)(l * 2 + 1) * (1ULL << 20);
           uint64_t aqk[15] = {0ULL, pk, pv, 0ULL, df2.L[l].k_norm, 0ULL, df2.L[l].k_ring, df2.L[l].v_ring,
-                              pos_ptr_va, 0ULL, 0ULL, (uint64_t)(DF2_SWA - 1), (uint64_t)na, 1ULL, 8ULL};
-          b70_batch_dispatch(b70, k_df2_qknr_p, 2, (uint32_t)na, 1, 32, 1, 1, aqk, 15, (l == DF2_LAYERS - 1) ? flush_end : 0);
+                              pos_ptr_va, 0ULL, 0ULL, (uint64_t)(DF2_SWA - 1), (uint64_t)na, 1ULL, (uint64_t)p_kv};
+          b70_batch_dispatch(b70, k_df2_qknr_p, 2, (uint32_t)na, 1, 32, 1, 1, aqk, 15, (!do_l0_ovl && l == DF2_LAYERS - 1) ? flush_end : 0);
+        }
+        if (do_l0_ovl) {
+          uint64_t a1[7] = {d_df2_h16, d_df2_res, df2.L[0].in_ln, d_head_am, (uint64_t)DF2_BLK, 1ULL, 0ULL};
+          b70_batch_dispatch(b70, k_df2_rmsnorm_ss_am_p, 8, (uint32_t)DF2_BLK, 1, 32, 1, 1, a1, 7, 1);
         }
       } else {
         for (int l = 0; l < DF2_LAYERS; ++l) {
@@ -5347,8 +5392,8 @@ struct Qwen4Engine {
           uint64_t pv = d_part_dense + (uint64_t)(l * 2 + 1) * (1ULL << 20);
           uint64_t dk = d_df2_k + (uint64_t)l * 16384ULL;
           uint64_t dv = d_df2_v + (uint64_t)l * 16384ULL;
-          uint64_t ark[6] = {pk, dk, 0ULL, (uint64_t)na, 256ULL, 8ULL};
-          uint64_t arv[6] = {pv, dv, 0ULL, (uint64_t)na, 256ULL, 8ULL};
+          uint64_t ark[6] = {pk, dk, 0ULL, (uint64_t)na, 256ULL, (uint64_t)p_kv};
+          uint64_t arv[6] = {pv, dv, 0ULL, (uint64_t)na, 256ULL, (uint64_t)p_kv};
           b70_batch_dispatch(b70, k_df2_red, 2, (uint32_t)na, 1, 32, 1, 1, ark, 6, 0);
           b70_batch_dispatch(b70, k_df2_red, 2, (uint32_t)na, 1, 32, 1, 1, arv, 6, (l == DF2_LAYERS - 1) ? 1 : 0);
         }
@@ -5469,50 +5514,45 @@ struct Qwen4Engine {
         b70_batch_begin_record(b70);
         {
           uint64_t ap[3] = {SRAM_IN, d_df2_ids, d_df2_pos};
-          b70_batch_dispatch(b70, k_df2_prep, 1, 1, 1, 32, 1, 1, ap, 3, 1);
+          b70_batch_dispatch(b70, k_df2_prep, 1, 1, 1, 32, 1, 1, ap, 3, use_direct_sram ? 0 : 1);
         }
-        emit_solo_commit_and_df2_ctx(na, d_df2_pos, 0);
+        emit_solo_commit_and_df2_ctx(na, d_df2_pos, 0, false, false);
         rec_df2_post[na] = b70_batch_end_record(b70, 0);
 
-        // Climb 10A/22A/55 FUSED & OVERLAPPED: PLE+Direct GDN Commit(na) || DFlash2 ctx-KV append(na) + 7-Token Parallel Draft!
+        // Climb 10A/22A/55/57 FUSED & OVERLAPPED: PLE+Direct GDN Commit(na) || DFlash2 ctx-KV append(na) + 7-Token Parallel Draft!
         b70_batch_begin_record(b70);
         {
           uint64_t ap[3] = {SRAM_IN, d_df2_ids, d_df2_pos};
           b70_batch_dispatch(b70, k_df2_prep, 1, 1, 1, 32, 1, 1, ap, 3, use_direct_sram ? 0 : 1);
         }
-        if (use_direct_sram) {
-          emit_solo_commit_and_df2_ctx(na, d_df2_pos, 0, df2_intl_gdn == 1);
+        const bool solo_l0_ovl = (use_df2_l0_ovl && use_direct_sram && use_df2_fused_red >= 1 && use_q8_df2 == 2 && use_df2_fast_am);
+        if (solo_l0_ovl) {
+          emit_solo_commit_and_df2_ctx(na, d_df2_pos, 0, df2_intl_gdn == 1, true);
+          emit_df2_block_draft(SRAM_D2H, (df2_intl_gdn == 1) ? na : 0, true, true);
+        } else if (use_direct_sram) {
+          emit_solo_commit_and_df2_ctx(na, d_df2_pos, 0, df2_intl_gdn == 1, false);
           uint64_t ae[6] = {emb_trellis, emb_signs, d_df2_ids, d_df2_h16, 0ULL, (uint64_t)DF2_BLK};
           b70_batch_dispatch(b70, k_emb_k6, 8, (uint32_t)DF2_BLK, 1, 32, 1, 1, ae, 6, 1);
-          emit_df2_block_draft(SRAM_D2H, (df2_intl_gdn == 1) ? na : 0, true);
+          emit_df2_block_draft(SRAM_D2H, (df2_intl_gdn == 1) ? na : 0, true, false);
         } else {
-          emit_solo_commit_and_df2_ctx(na, d_df2_pos, 1, df2_intl_gdn == 1);
-          emit_df2_block_draft(SRAM_D2H, (df2_intl_gdn == 1) ? na : 0);
+          emit_solo_commit_and_df2_ctx(na, d_df2_pos, 1, df2_intl_gdn == 1, false);
+          emit_df2_block_draft(SRAM_D2H, (df2_intl_gdn == 1) ? na : 0, false, false);
         }
         rec_df2_post_draft[na] = b70_batch_end_record(b70, 1);
       }
 
-      // Climb 12B/22A: Overlapped Multi-Slot PLE+Direct 30xGDN In-Place Commit || DFlash2 CtxAppend + Draft!
-      auto emit_mblk_commit_and_df2_ctx = [&](int C, int B, int flush_end, bool defer_gdn_delta = false) {
+      // Climb 12B/22A/57: Overlapped Multi-Slot PLE+Direct 30xGDN In-Place Commit || DFlash2 CtxAppend + Draft!
+      auto emit_mblk_commit_and_df2_ctx = [&](int C, int B, int flush_end, bool defer_gdn_delta = false, bool for_draft = false) {
         int M = C * B;
-        int p_fc = (M <= 16) ? 8 : ((M <= 32) ? 4 : 2);
-        int p_kv = (M >= 32) ? 4 : 8;
+        int p_fc = (override_df2_pfc > 0) ? override_df2_pfc : ((M <= 16) ? 8 : ((M <= 32) ? 4 : 2));
+        int p_kv = (override_df2_pkv_ctx > 0) ? override_df2_pkv_ctx : ((M >= 32) ? 4 : 8);
         const bool fuse_lo = (use_df2_fused_red == 1);
         const bool fuse_hi = (use_df2_fused_red >= 1);
         int eff_gdn_lx = (gdn_lx > 0) ? gdn_lx : ((C == 2 || C >= 8) ? 4 : 8); // Climb 21 sweep: commit_replay glx=8 wins @ C=1,4,8; glx=4 @ C=2!
         uint32_t glx = (uint32_t)((eff_gdn_lx > 1 && (32 % eff_gdn_lx) == 0) ? eff_gdn_lx : 1);
-        emit_df2_quant_x(d_df2_taps, M, 5 * H_DIM);
-        // Wave 1: k_ple_rep_mblk + 30x k_gdn_cadv_mblk (+ first 15x direct GDN commit when split!) || df2.fc -> 1 barrier!
-        {
-          uint64_t ap[6] = {ple.conv_pool, ple.rep_nc, ple.conv_pool, d_slot_arr, d_nacc_arr, (uint64_t)B};
-          b70_batch_dispatch(b70, k_ple_rep_mblk, HC_DIM / 32, (uint32_t)C, 1, 32, 1, 1, ap, 6, 0);
-        }
-        int g_idx = 0;
         const bool zc = (use_gdn_bf16_s != 0 && use_gdn_zc_commit != 0);
         const bool split_w13 = (zc && !defer_gdn_delta && df2_intl_gdn == 2);
         const bool pp_gdn = (!zc && !defer_gdn_delta && use_q8_df2 == 2 && use_df2_fast_am);
-        // Climb 31/32B: 3-stage 10+10+10 L2-resident ping-pong GDN replay (keeps 2x7.5MiB=15MiB < 18MiB L2,
-        //               full 192*C-WG occupancy Q-skip k_gdn_crep_mblk + 512B e_gdn_repm4_bf16, 100% bit-exact!)
         auto tmp_bslot = [&](int gi) -> int {
           return pp_gdn ? (((gi / 10) & 1) * 10 + (gi % 10)) : gi;
         };
@@ -5543,6 +5583,14 @@ struct Qwen4Engine {
             b70_batch_dispatch(b70, use_gdn_bf16_s ? e_gdn_repm4_bf16 : e_gdn_repm4, (uint32_t)(GDN_VH * 32 * C) / glx, 1, 1, glx, 1, 1, ad, 11, 0);
           }
         };
+
+        emit_df2_quant_x(d_df2_taps, M, 5 * H_DIM);
+        // Wave 1: k_ple_rep_mblk + 30x k_gdn_cadv_mblk (+ first 15x direct GDN commit when split!) || df2.fc -> 1 barrier!
+        {
+          uint64_t ap[6] = {ple.conv_pool, ple.rep_nc, ple.conv_pool, d_slot_arr, d_nacc_arr, (uint64_t)B};
+          b70_batch_dispatch(b70, k_ple_rep_mblk, HC_DIM / 32, (uint32_t)C, 1, 32, 1, 1, ap, 6, 0);
+        }
+        int g_idx = 0;
         for (int l = 0; l < N_LAYERS; ++l) {
           if (layers[l].is_qsa) continue;
           const GdnVA &G = layers[l].gdn;
@@ -5561,8 +5609,9 @@ struct Qwen4Engine {
         emit_df2_f16(df2.fc, d_df2_taps, d_part_dense, M, 5 * H_DIM, H_DIM, p_fc, 1, true);
 
         // Wave 2: df2.fc reduce -> df2_rmsnorm (+i8) (overlapped with ping-pong GDN replay 0..9 / 10..19 / 20..29!)
+        const bool do_l0_ovl = (use_df2_l0_ovl && for_draft && use_direct_sram && fuse_hi && use_q8_df2 == 2 && use_df2_fast_am);
         if (pp_gdn) {
-          // Wave 2a: e_gdn_cmt(0..9) + k_gdn_crep_pn(10..19) || k_df2_rmsnorm_ss_am_p -> existing Barrier 2a!
+          // Wave 2a: e_gdn_cmt(0..9) + k_gdn_crep_pn(10..19) (+ k_emb_k6!) || k_df2_rmsnorm_ss_am_p -> existing Barrier 2a!
           g_idx = 0;
           for (int l = 0; l < N_LAYERS; ++l) {
             if (layers[l].is_qsa) continue;
@@ -5570,6 +5619,10 @@ struct Qwen4Engine {
             if (g_idx < 10) emit_mblk_drep(G, g_idx);
             else if (g_idx < 20) emit_mblk_crep(G, g_idx);
             ++g_idx;
+          }
+          if (do_l0_ovl) {
+            uint64_t ae[6] = {emb_trellis, emb_signs, d_df2_ids, d_df2_h16, 0ULL, (uint64_t)M};
+            b70_batch_dispatch(b70, k_emb_k6, 8, (uint32_t)M, 1, 32, 1, 1, ae, 6, 0);
           }
           uint64_t a1[7] = {d_part_dense, d_part_dense + (16ULL << 20), df2.hidden_norm, d_head_am, (uint64_t)M, (uint64_t)p_fc, 1ULL};
           b70_batch_dispatch(b70, k_df2_rmsnorm_ss_am_p, 8, (uint32_t)M, 1, 32, 1, 1, a1, 7, 1);
@@ -5586,6 +5639,10 @@ struct Qwen4Engine {
           uint64_t a2[6] = {d_part_dense + (16ULL << 20), df2.hidden_norm, d_head_am, d_df2_ctx, d_normed_q8, d_normed_xsc};
           b70_batch_dispatch(b70, k_df2_rmsnorm_from_ss_i8, 8, (uint32_t)M, 1, 32, 1, 1, a2, 6, 1);
         } else {
+          if (do_l0_ovl) {
+            uint64_t ae[6] = {emb_trellis, emb_signs, d_df2_ids, d_df2_h16, 0ULL, (uint64_t)M};
+            b70_batch_dispatch(b70, k_emb_k6, 8, (uint32_t)M, 1, 32, 1, 1, ae, 6, 0);
+          }
           emit_df2_rmsnorm_p(d_part_dense, d_part_dense + (16ULL << 20), df2.hidden_norm, d_df2_ctx, M, p_fc, fuse_lo);
         }
 
@@ -5618,7 +5675,11 @@ struct Qwen4Engine {
             uint64_t pv = d_part_dense + (uint64_t)(l * 2 + 1) * (1ULL << 20);
             uint64_t aqk[16] = {0ULL, pk, pv, 0ULL, df2.L[l].k_norm, 0ULL, df2.L[l].k_ring, df2.L[l].v_ring,
                                 d_slot_arr, d_prev_pos_arr, d_nacc_arr, (uint64_t)M, (uint64_t)B, 0ULL, 1ULL, (uint64_t)p_kv};
-            b70_batch_dispatch(b70, k_df2_qknr_mblk_p, 2, (uint32_t)M, 1, 32, 1, 1, aqk, 16, (l == DF2_LAYERS - 1) ? flush_end : 0);
+            b70_batch_dispatch(b70, k_df2_qknr_mblk_p, 2, (uint32_t)M, 1, 32, 1, 1, aqk, 16, (!do_l0_ovl && l == DF2_LAYERS - 1) ? flush_end : 0);
+          }
+          if (do_l0_ovl) {
+            uint64_t a1[7] = {d_df2_h16, d_df2_res, df2.L[0].in_ln, d_head_am, (uint64_t)M, 1ULL, 0ULL};
+            b70_batch_dispatch(b70, k_df2_rmsnorm_ss_am_p, 8, (uint32_t)M, 1, 32, 1, 1, a1, 7, 1);
           }
         } else {
           for (int l = 0; l < DF2_LAYERS; ++l) {
@@ -5683,21 +5744,25 @@ struct Qwen4Engine {
         }
         rec_mblk_verify[C] = b70_batch_end_record(b70, 1);
 
-        // 2. Climb 12B/55 FUSED & OVERLAPPED: PLE+30xGDN Commit (glx=4) || DF2 CtxAppend -> 5L DF2 Draft!
+        // 2. Climb 12B/55/57 FUSED & OVERLAPPED: PLE+30xGDN Commit (glx=4) || DF2 CtxAppend -> 5L DF2 Draft!
         b70_batch_begin_record(b70);
         {
           uint64_t ap[8] = {SRAM_IN, d_slot_arr, d_pos_arr, d_prev_pos_arr, d_nacc_arr, d_df2_ids,
                             (uint64_t)C, (uint64_t)B};
           b70_batch_dispatch(b70, k_df2_prep_mblk, 1, 1, 1, 32, 1, 1, ap, 8, use_direct_sram ? 0 : 1);
         }
-        if (use_direct_sram) {
-          emit_mblk_commit_and_df2_ctx(C, B, 0, df2_intl_gdn == 1);
+        const bool mblk_l0_ovl = (use_df2_l0_ovl && use_direct_sram && use_df2_fused_red >= 1 && use_q8_df2 == 2 && use_df2_fast_am);
+        if (mblk_l0_ovl) {
+          emit_mblk_commit_and_df2_ctx(C, B, 0, df2_intl_gdn == 1, true);
+          emit_df2_mblk_draft(C, B, SRAM_D2H, df2_intl_gdn == 1, true, true);
+        } else if (use_direct_sram) {
+          emit_mblk_commit_and_df2_ctx(C, B, 0, df2_intl_gdn == 1, false);
           uint64_t ae[6] = {emb_trellis, emb_signs, d_df2_ids, d_df2_h16, 0ULL, (uint64_t)M};
           b70_batch_dispatch(b70, k_emb_k6, 8, (uint32_t)M, 1, 32, 1, 1, ae, 6, 1);
-          emit_df2_mblk_draft(C, B, SRAM_D2H, df2_intl_gdn == 1, true);
+          emit_df2_mblk_draft(C, B, SRAM_D2H, df2_intl_gdn == 1, true, false);
         } else {
-          emit_mblk_commit_and_df2_ctx(C, B, 1, df2_intl_gdn == 1);
-          emit_df2_mblk_draft(C, B, SRAM_D2H, df2_intl_gdn == 1);
+          emit_mblk_commit_and_df2_ctx(C, B, 1, df2_intl_gdn == 1, false);
+          emit_df2_mblk_draft(C, B, SRAM_D2H, df2_intl_gdn == 1, false, false);
         }
         rec_df2_mblk_post_draft[C] = b70_batch_end_record(b70, 1);
 
@@ -5706,9 +5771,9 @@ struct Qwen4Engine {
         {
           uint64_t ap[8] = {SRAM_IN, d_slot_arr, d_pos_arr, d_prev_pos_arr, d_nacc_arr, d_df2_ids,
                             (uint64_t)C, (uint64_t)B};
-          b70_batch_dispatch(b70, k_df2_prep_mblk, 1, 1, 1, 32, 1, 1, ap, 8, 1);
+          b70_batch_dispatch(b70, k_df2_prep_mblk, 1, 1, 1, 32, 1, 1, ap, 8, use_direct_sram ? 0 : 1);
         }
-        emit_mblk_commit_and_df2_ctx(C, B, 0);
+        emit_mblk_commit_and_df2_ctx(C, B, 0, false, false);
         rec_df2_mblk_post_only[C] = b70_batch_end_record(b70, 0);
 
         // 4. Climb 11B: Batched C-Slot Initial Draft (1 GPU call instead of C calls after batched prefill!)
@@ -6016,19 +6081,46 @@ struct Qwen4Engine {
       kvb8[ci] = kv_bases[ci];
       len8[ci] = ragged ? ((off8[ci] << 16) | lens[ci]) : lens[ci];
     }
-    b70_h2d_fast(b70, d_slot_arr,    sl8,  32);
-    b70_h2d_fast(b70, d_pos_arr,     pos8, 32);
-    b70_h2d_fast(b70, d_kv_base_arr, kvb8, 32);
-    b70_h2d_fast(b70, d_nacc_arr,    len8, 32);
-    b70_h2d_fast(b70, d_tok_ids,     flat_toks,      (size_t)M * 4ULL);
-    b70_h2d_fast(b70, d_ple_emb,     ple_all.data(), (size_t)M * H_DIM * 2ULL);
-    stats.bytes_usb_h2d += 128ULL + (uint64_t)M * (4ULL + H_DIM * 2ULL);
+    if (use_pf_pack_h2d) {
+      std::vector<uint8_t> hdr_tok(128ULL + (size_t)M * 4ULL, 0);
+      memcpy(hdr_tok.data() + 0,   sl8,       32);
+      memcpy(hdr_tok.data() + 32,  pos8,      32);
+      memcpy(hdr_tok.data() + 64,  kvb8,      32);
+      memcpy(hdr_tok.data() + 96,  len8,      32);
+      memcpy(hdr_tok.data() + 128, flat_toks, (size_t)M * 4ULL);
+      b70_h2d_fast(b70, d_part_dense, hdr_tok.data(), hdr_tok.size());
+      b70_h2d_fast(b70, d_ple_emb,    ple_all.data(), (size_t)M * H_DIM * 2ULL);
+      stats.bytes_usb_h2d += hdr_tok.size() + (uint64_t)M * H_DIM * 2ULL;
 
-    // 4. ONE Shared 40-Layer Batched Forward Pass (M = C * B_pf, write-through exact per-slot lens!)
-    b70_batch_begin(b70);
-    {
-      uint64_t ae[6] = {emb_trellis, emb_signs, d_tok_ids, d_emb_save, d_streams, (uint64_t)M};
-      b70_batch_dispatch(b70, k_emb_k6, 8, (uint32_t)M, 1, 32, 1, 1, ae, 6, 1);
+      // 4. ONE Shared 40-Layer Batched Forward Pass (unpack sl/pos/kvb/len on GPU || k_emb_k6 -> 0 extra barriers!)
+      b70_batch_begin(b70);
+      {
+        uint64_t a0[3] = {d_part_dense + 0ULL,  d_slot_arr,    8ULL};
+        uint64_t a1[3] = {d_part_dense + 32ULL, d_pos_arr,     8ULL};
+        uint64_t a2[3] = {d_part_dense + 64ULL, d_kv_base_arr, 8ULL};
+        uint64_t a3[3] = {d_part_dense + 96ULL, d_nacc_arr,    8ULL};
+        b70_batch_dispatch(b70, k_copy_i32, 1, 1, 1, 32, 1, 1, a0, 3, 0);
+        b70_batch_dispatch(b70, k_copy_i32, 1, 1, 1, 32, 1, 1, a1, 3, 0);
+        b70_batch_dispatch(b70, k_copy_i32, 1, 1, 1, 32, 1, 1, a2, 3, 0);
+        b70_batch_dispatch(b70, k_copy_i32, 1, 1, 1, 32, 1, 1, a3, 3, 0);
+        uint64_t ae[6] = {emb_trellis, emb_signs, d_part_dense + 128ULL, d_emb_save, d_streams, (uint64_t)M};
+        b70_batch_dispatch(b70, k_emb_k6, 8, (uint32_t)M, 1, 32, 1, 1, ae, 6, 1);
+      }
+    } else {
+      b70_h2d_fast(b70, d_slot_arr,    sl8,  32);
+      b70_h2d_fast(b70, d_pos_arr,     pos8, 32);
+      b70_h2d_fast(b70, d_kv_base_arr, kvb8, 32);
+      b70_h2d_fast(b70, d_nacc_arr,    len8, 32);
+      b70_h2d_fast(b70, d_tok_ids,     flat_toks,      (size_t)M * 4ULL);
+      b70_h2d_fast(b70, d_ple_emb,     ple_all.data(), (size_t)M * H_DIM * 2ULL);
+      stats.bytes_usb_h2d += 128ULL + (uint64_t)M * (4ULL + H_DIM * 2ULL);
+
+      // 4. ONE Shared 40-Layer Batched Forward Pass (M = C * B_pf, write-through exact per-slot lens!)
+      b70_batch_begin(b70);
+      {
+        uint64_t ae[6] = {emb_trellis, emb_signs, d_tok_ids, d_emb_save, d_streams, (uint64_t)M};
+        b70_batch_dispatch(b70, k_emb_k6, 8, (uint32_t)M, 1, 32, 1, 1, ae, 6, 1);
+      }
     }
     int sub_mask = 3; // Climb 13A FIX: 8 layers exceeded 256 KiB SRAM_HALF -> fell back to slow USB (+300ms on C2/C4)! Always 4 layers/submit!
     for (int l = 0; l < N_LAYERS; ++l) {
@@ -6102,6 +6194,13 @@ struct Qwen4Engine {
       din[40] = DF2_MASK_ID;
       size_t d2h_b = (size_t)M_msk * (64 * 4 + DF2_SEL_RANK * 2);
       uint8_t out_buf[MAX_MBLK_M * (64 * 4 + DF2_SEL_RANK * 2)];
+      dispatch_group_t pf_grp = nullptr;
+      if (use_pf_pack_h2d) {
+        pf_grp = dispatch_group_create();
+        dispatch_group_async(pf_grp, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+          ngram.prefetch_tokens(slot_ids, out_tok0s, C);
+        });
+      }
       b70_sram_write_and_submit_rec_d2h(b70, 16, din, sizeof(din),
                                         &rec_df2_mblk_init_draft[C], out_buf, d2h_b, 30.0);
       const int32_t  *t32 = (const int32_t *)out_buf;
@@ -6109,6 +6208,10 @@ struct Qwen4Engine {
       for (int ci = 0; ci < C; ++ci) {
         df2_select_walk_k(t32 + (ci * K_d) * 64, hp + (ci * K_d) * DF2_SEL_RANK,
                           out_tok0s[ci], K_d, out_drafts_c7 + ci * 7);
+      }
+      if (pf_grp) {
+        dispatch_group_wait(pf_grp, DISPATCH_TIME_FOREVER);
+        dispatch_release(pf_grp);
       }
       stats.bytes_usb_h2d += sizeof(din);
       stats.bytes_usb_d2h += d2h_b;
@@ -6206,7 +6309,7 @@ struct Qwen4Engine {
     const int K7 = DF2_BLK - 1;
     const size_t D2H_BYTES = (size_t)(K7 * 64 * 4 + K7 * DF2_SEL_RANK * 2); // 5376 B!
     std::vector<uint8_t> df2_out_buf(D2H_BYTES);
-    std::vector<uint8_t> sram_pkt(64 + (size_t)DF2_BLK * H_DIM * 2ULL);
+    std::vector<uint8_t> sram_pkt((64ULL + (size_t)DF2_BLK * H_DIM * 2ULL + 511ULL) & ~511ULL, 0);
 
     int32_t draft_ids[8] = {};
     bool have_drafts = false;
@@ -6237,7 +6340,8 @@ struct Qwen4Engine {
       ver_toks[0] = cur_tok;
       for (int i = 0; i < K7; ++i) ver_toks[1 + i] = draft_ids[i];
 
-      size_t pkt_len = 64ULL + (size_t)M * H_DIM * 2ULL;
+      size_t raw_len = 64ULL + (size_t)M * H_DIM * 2ULL;
+      size_t pkt_len = use_pf_pack_h2d ? ((raw_len + 511ULL) & ~511ULL) : raw_len;
       memset(sram_pkt.data(), 0, 64);
       int32_t *hdr = (int32_t *)sram_pkt.data();
       hdr[0]  = prev_pos;
@@ -6250,8 +6354,9 @@ struct Qwen4Engine {
       // USB CALL #1: ALL 40-layer B70 verify mega-batch (M = 8) -> 8 Top-32 distributions!
       int32_t top32_all[DF2_BLK * 64] = {};
       double tv0 = now_ms();
+      const B70Recorded *vrec = (use_qsa_dense_fast && prev_pos + M <= 2048) ? &rec_verify_dense : &rec_verify[M];
       b70_sram_write_and_submit_rec_d2h(b70, 16, sram_pkt.data(), pkt_len,
-                                        &rec_verify[M], top32_all, (size_t)M * 256ULL, 30.0);
+                                        vrec, top32_all, (size_t)M * 256ULL, 30.0);
       stats.ms_trunk_b70 += now_ms() - tv0;
       stats.bytes_usb_h2d += pkt_len;
       stats.bytes_usb_d2h += (uint64_t)M * 256ULL;
@@ -6288,8 +6393,8 @@ struct Qwen4Engine {
       slots[0].last_pos_3d += n_acc;
 
       if (stop_now || emitted >= max_new_tokens || slots[0].pos + DF2_BLK >= max_ctx) {
-        // Climb 10A: rec_df2_post[n_acc] already includes overlapped PLE+GDN commit + DFlash2 ctx append in 1 USB call!
-        {
+        // Climb 57: Skip wasted final rec_df2_post commit when request is completely finished!
+        if (!(use_skip_final_post && (stop_now || emitted >= max_new_tokens))) {
           int32_t din[16] = {slots[0].pos, next_tok, DF2_MASK_ID, prev_pos};
           double tpo0 = now_ms();
           b70_sram_write(b70, 16, din, 64);
@@ -6361,7 +6466,7 @@ struct Qwen4Engine {
       return emitted;
     }
 
-    std::vector<uint8_t> sram_pkt(64 + (size_t)(MAX_VERIFY_M) * H_DIM * 2ULL);
+    std::vector<uint8_t> sram_pkt((64ULL + (size_t)(MAX_VERIFY_M) * H_DIM * 2ULL + 511ULL) & ~511ULL, 0);
     int K_cur = std::min(K_use, max_new_tokens - emitted);
     int32_t draft_ids[16] = {};
     bool have_drafts = false;
@@ -6387,7 +6492,8 @@ struct Qwen4Engine {
       ver_toks[0] = cur_tok;
       for (int i = 0; i < K_cur; ++i) ver_toks[1 + i] = draft_ids[i];
 
-      size_t pkt_len = 64ULL + (size_t)M * H_DIM * 2ULL;
+      size_t raw_len = 64ULL + (size_t)M * H_DIM * 2ULL;
+      size_t pkt_len = use_pf_pack_h2d ? ((raw_len + 511ULL) & ~511ULL) : raw_len;
       memset(sram_pkt.data(), 0, 64);
       int32_t *hdr = (int32_t *)sram_pkt.data();
       hdr[0]  = slots[0].pos;
@@ -6583,7 +6689,7 @@ struct Qwen4Engine {
       for (int k = 0; k < K_d; ++k) ver_toks[ci * B + 1 + k] = in_drafts_c7[ci * 7 + k];
     }
 
-    uint8_t sram_pkt[320 + MAX_MBLK_M * H_DIM * 2];
+    uint8_t sram_pkt[320 + MAX_MBLK_M * H_DIM * 2 + 512];
     memset(sram_pkt, 0, 320);
     int32_t *hdr = (int32_t *)sram_pkt;
     for (int ci = 0; ci < C; ++ci) {
@@ -6600,7 +6706,9 @@ struct Qwen4Engine {
 
     // USB CALL #1: Multi-Slot ALL-40-Layer Verify Mega-Batch (M = C * B <= 48)!
     int32_t top32_all[MAX_MBLK_M * 64] = {};
-    size_t pkt_len = 320ULL + (size_t)M * H_DIM * 2ULL;
+    size_t raw_len = 320ULL + (size_t)M * H_DIM * 2ULL;
+    size_t pkt_len = use_pf_pack_h2d ? ((raw_len + 511ULL) & ~511ULL) : raw_len;
+    if (pkt_len > raw_len) memset(sram_pkt + raw_len, 0, pkt_len - raw_len);
     double tv0 = now_ms();
     b70_sram_write_and_submit_rec_d2h(b70, 16, sram_pkt, pkt_len,
                                       &rec_mblk_verify[C], top32_all, (size_t)M * 256ULL, 30.0);
@@ -6676,11 +6784,13 @@ struct Qwen4Engine {
     const bool skip_draft_for_b_grow = (use_skip_tail_draft && n_alive > 0 && mblk_B_for_C(n_alive) > B);
 
     if (all_done || skip_draft_for_b_grow) {
-      double tpo0 = now_ms();
-      b70_sram_write(b70, 16, din, sizeof(din));
-      b70_submit_recorded(b70, &rec_df2_mblk_post_only[C], 30.0);
-      stats.ms_mtp_post += now_ms() - tpo0;
-      stats.bytes_usb_h2d += sizeof(din);
+      if (!(use_skip_final_post && all_done)) {
+        double tpo0 = now_ms();
+        b70_sram_write(b70, 16, din, sizeof(din));
+        b70_submit_recorded(b70, &rec_df2_mblk_post_only[C], 30.0);
+        stats.ms_mtp_post += now_ms() - tpo0;
+        stats.bytes_usb_h2d += sizeof(din);
+      }
       if (skip_draft_for_b_grow) {
         for (int ci = 0; ci < C; ++ci) {
           if (!out_done_flags[ci]) out_next_drafts_c7[ci * 7] = -1;
