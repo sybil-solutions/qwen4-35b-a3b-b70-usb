@@ -98,6 +98,8 @@ int      b70_d2h_fast_and_submit_bb(B70Ctx *ctx, uint64_t src_va, void *host_dst
 
 // Pre-recorded VRAM batch API (ZERO BB/IND USB upload during inference!)
 void        b70_batch_begin_record(B70Ctx *ctx);
+void        b70_record_get_mark(B70Ctx *ctx, uint64_t *bb_off, uint64_t *ind_off);
+void        b70_record_set_mark(B70Ctx *ctx, uint64_t bb_off, uint64_t ind_off);
 uint64_t    b70_batch_last_arg_vram(B70Ctx *ctx, const B70Kernel *k, int arg_index);
 B70Recorded b70_batch_end_record(B70Ctx *ctx, int ring_cq_for_d2h);
 int         b70_submit_recorded_async(B70Ctx *ctx, const B70Recorded *rec);

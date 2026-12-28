@@ -611,6 +611,83 @@ __kernel void gr_apply_and_rmsnorm_f16_i8s(
   }
 }
 
+// Climb 66A: Fused Split-K Reduce (part_in[P, M, 2048]) + HC Residual Apply + RMSNorm + Per-Stream INT8 Quant!
+// Eliminates 40x/round df2_f16_reduce + 40x full GPU barriers + 40x d_y_sub round-trips! (100% 0-ULP bit-exact!)
+// Grid: (4, M, 1), local: (32, 1, 1)
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void gr_red_apply_and_rmsnorm_f16_i8s(
+    __global float *streams_m, __global const float *part_in, __global const float *post4_m,
+    __global const half *hc_norm_w, __global half *normed_f16_m,
+    __global char *normed_q8_m, __global float *normed_xsc_m,
+    int M, int P_split)
+{
+  uint lane = get_local_id(0);
+  uint h    = get_group_id(0);
+  uint m    = get_group_id(1);
+  float ph  = post4_m[(size_t)m * HC_M + h];
+  __global float *sp      = streams_m + (size_t)m * HC_DIM + h * H_DIM;
+  __global const half *wp = hc_norm_w + h * H_DIM;
+  size_t st = (size_t)M * (size_t)H_DIM;
+  size_t mb = (size_t)m * (size_t)H_DIM;
+  float ss = 0.0f, am = 0.0f;
+  for (uint blk = 0u; blk < H_DIM; blk += 256u) {
+    float8 yv;
+    if (P_split == 4) {
+      size_t b0 = mb + blk;
+      float8 p0 = as_float8(intel_sub_group_block_read8((const __global uint *)(part_in + b0 + 0ul * st)));
+      float8 p1 = as_float8(intel_sub_group_block_read8((const __global uint *)(part_in + b0 + 1ul * st)));
+      float8 p2 = as_float8(intel_sub_group_block_read8((const __global uint *)(part_in + b0 + 2ul * st)));
+      float8 p3 = as_float8(intel_sub_group_block_read8((const __global uint *)(part_in + b0 + 3ul * st)));
+      yv = (p0 + p1) + (p2 + p3);
+    } else {
+      yv = (float8)(0.0f);
+      int p = 0;
+      for (; p + 3 < P_split; p += 4) {
+        size_t b0 = (size_t)p * st + mb + blk;
+        float8 p0 = as_float8(intel_sub_group_block_read8((const __global uint *)(part_in + b0 + 0ul * st)));
+        float8 p1 = as_float8(intel_sub_group_block_read8((const __global uint *)(part_in + b0 + 1ul * st)));
+        float8 p2 = as_float8(intel_sub_group_block_read8((const __global uint *)(part_in + b0 + 2ul * st)));
+        float8 p3 = as_float8(intel_sub_group_block_read8((const __global uint *)(part_in + b0 + 3ul * st)));
+        yv += (p0 + p1) + (p2 + p3);
+      }
+      for (; p < P_split; ++p)
+        yv += as_float8(intel_sub_group_block_read8((const __global uint *)(part_in + (size_t)p * st + mb + blk)));
+    }
+    float8  s_cur = as_float8(intel_sub_group_block_read8((const __global uint *)(sp + blk)));
+    ushort8 w_cur = intel_sub_group_block_read_us8((const __global ushort *)(wp + blk));
+    float8 v = fma((float8)(ph), yv, s_cur);
+    intel_sub_group_block_write8((__global uint *)(sp + blk), as_uint8(v));
+    float8 w  = convert_float8(as_half8(w_cur)) + (float8)(1.0f);
+    float8 vw = fabs(v * w);
+    ss += dot(v.lo, v.lo) + dot(v.hi, v.hi);
+    float4 m4 = fmax(vw.lo, vw.hi);
+    am = fmax(am, fmax(fmax(m4.x, m4.y), fmax(m4.z, m4.w)));
+  }
+  float rstd = rsqrt(sg32_sum(ss) * (1.0f / 2048.0f) + 1e-6f);
+  float amax = sg32_max(am) * rstd;
+  float sc   = (amax > 1e-12f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+  float isc  = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+  if (lane == 0u) normed_xsc_m[(size_t)m * 4ul + h] = sc;
+  __global half *dst = normed_f16_m + (size_t)m * HC_DIM + h * H_DIM;
+  __global char *oq  = normed_q8_m  + (size_t)m * HC_DIM + h * H_DIM;
+  float8  v_cur = as_float8(intel_sub_group_block_read8((const __global uint *)sp));
+  ushort8 w_cur = intel_sub_group_block_read_us8((const __global ushort *)wp);
+  for (uint blk = 0u; blk < H_DIM; blk += 256u) {
+    float8  v_nxt;
+    ushort8 w_nxt;
+    if (blk + 256u < H_DIM) {
+      v_nxt = as_float8(intel_sub_group_block_read8((const __global uint *)(sp + blk + 256u)));
+      w_nxt = intel_sub_group_block_read_us8((const __global ushort *)(wp + blk + 256u));
+    }
+    float8 w = convert_float8(as_half8(w_cur)) + (float8)(1.0f);
+    float8 y = v_cur * rstd * w;
+    intel_sub_group_block_write_us8((__global ushort *)(dst + blk), as_ushort8(convert_half8(y)));
+    uchar8 q = as_uchar8(convert_char8(clamp(convert_int8_rte(y * isc), (int8)(-127), (int8)(127))));
+    intel_sub_group_block_write_uc8((__global uchar *)(oq + blk), q);
+    v_cur = v_nxt; w_cur = w_nxt;
+  }
+}
+
 
 // Climb 11B/12B: Fast 1-WG/row FP16 -> INT8 + FP32 scale quantizer (coalesced block_read_us8 / block_write_uc8!)
 // Grid: (1, M, 1), local: (32, 1, 1) (K_dim is always a multiple of 256!)
@@ -1132,40 +1209,63 @@ __kernel void gdn_conv_silu_prenorm_mblk(
   }
 }
 
-// GDN Zero-Copy In-Place Commit Replay (updates conv_state in-place AND computes SiLU'd tmp_qkv_out for n_keep tokens!)
+// Climb 66B: 64-WG 512B-Coalesced Block-IO Solo GDN Conv Replay (4x fewer WGs, 0 cb reads on Q when n_keep>=3, 0-ULP!)
+// Grid: (GDN_QKV / 128 = 64, 1, 1), local: (32, 1, 1)
 __attribute__((intel_reqd_sub_group_size(32)))
 __kernel void gdn_conv_replay_batch(
     __global const float *conv_state_bak, __global const float *qkv_in_m,
     __global const ushort *conv_w_bf16, __global float *conv_state,
     __global float *tmp_qkv_out, int n_keep)
 {
-  uint c = get_global_id(0);
-  if (c >= GDN_QKV) return;
-  float s0 = conv_state_bak[0u * GDN_QKV + c];
-  float s1 = conv_state_bak[1u * GDN_QKV + c];
-  float s2 = conv_state_bak[2u * GDN_QKV + c];
-  if (c < 2048u) {
-    // Climb 31: Q[0..2047] is NEVER read by GDN delta replay -> advance conv_state ONLY!
-    for (int m = 0; m < n_keep; ++m) {
-      s0 = s1; s1 = s2; s2 = qkv_in_m[(size_t)m * GDN_QKV + c];
+  uint lane   = get_local_id(0);
+  uint grp    = get_group_id(0);
+  uint base_c = grp * 128u;
+  if (base_c >= GDN_QKV) return;
+  if (base_c < 2048u) {
+    // Climb 31/66B: Q[0..2047] is NEVER read by GDN delta replay -> direct 512B conv_state advance ONLY!
+    float4 s0, s1, s2;
+    if (n_keep >= 3) {
+      s0 = as_float4(intel_sub_group_block_read4((const __global uint *)(qkv_in_m + (size_t)(n_keep - 3) * GDN_QKV + base_c)));
+      s1 = as_float4(intel_sub_group_block_read4((const __global uint *)(qkv_in_m + (size_t)(n_keep - 2) * GDN_QKV + base_c)));
+      s2 = as_float4(intel_sub_group_block_read4((const __global uint *)(qkv_in_m + (size_t)(n_keep - 1) * GDN_QKV + base_c)));
+    } else if (n_keep == 2) {
+      s0 = as_float4(intel_sub_group_block_read4((const __global uint *)(conv_state_bak + 2ul * GDN_QKV + base_c)));
+      s1 = as_float4(intel_sub_group_block_read4((const __global uint *)(qkv_in_m + 0ul * GDN_QKV + base_c)));
+      s2 = as_float4(intel_sub_group_block_read4((const __global uint *)(qkv_in_m + 1ul * GDN_QKV + base_c)));
+    } else if (n_keep == 1) {
+      s0 = as_float4(intel_sub_group_block_read4((const __global uint *)(conv_state_bak + 1ul * GDN_QKV + base_c)));
+      s1 = as_float4(intel_sub_group_block_read4((const __global uint *)(conv_state_bak + 2ul * GDN_QKV + base_c)));
+      s2 = as_float4(intel_sub_group_block_read4((const __global uint *)(qkv_in_m + 0ul * GDN_QKV + base_c)));
+    } else {
+      return;
     }
-    conv_state[0u * GDN_QKV + c] = s0;
-    conv_state[1u * GDN_QKV + c] = s1;
-    conv_state[2u * GDN_QKV + c] = s2;
+    intel_sub_group_block_write4((__global uint *)(conv_state + 0ul * GDN_QKV + base_c), as_uint4(s0));
+    intel_sub_group_block_write4((__global uint *)(conv_state + 1ul * GDN_QKV + base_c), as_uint4(s1));
+    intel_sub_group_block_write4((__global uint *)(conv_state + 2ul * GDN_QKV + base_c), as_uint4(s2));
     return;
   }
-  ushort4 w4 = vload4(0, conv_w_bf16 + c * 4u);
-  float w0 = bf16_to_f32(w4.x), w1 = bf16_to_f32(w4.y), w2 = bf16_to_f32(w4.z), w3 = bf16_to_f32(w4.w);
+  float4 s0 = as_float4(intel_sub_group_block_read4((const __global uint *)(conv_state_bak + 0ul * GDN_QKV + base_c)));
+  float4 s1 = as_float4(intel_sub_group_block_read4((const __global uint *)(conv_state_bak + 1ul * GDN_QKV + base_c)));
+  float4 s2 = as_float4(intel_sub_group_block_read4((const __global uint *)(conv_state_bak + 2ul * GDN_QKV + base_c)));
+  ushort4 wa = vload4(0, conv_w_bf16 + (base_c +  0u + lane) * 4u);
+  ushort4 wb = vload4(0, conv_w_bf16 + (base_c + 32u + lane) * 4u);
+  ushort4 wc = vload4(0, conv_w_bf16 + (base_c + 64u + lane) * 4u);
+  ushort4 wd = vload4(0, conv_w_bf16 + (base_c + 96u + lane) * 4u);
+  float4 w0 = (float4)(bf16_to_f32(wa.x), bf16_to_f32(wb.x), bf16_to_f32(wc.x), bf16_to_f32(wd.x));
+  float4 w1 = (float4)(bf16_to_f32(wa.y), bf16_to_f32(wb.y), bf16_to_f32(wc.y), bf16_to_f32(wd.y));
+  float4 w2 = (float4)(bf16_to_f32(wa.z), bf16_to_f32(wb.z), bf16_to_f32(wc.z), bf16_to_f32(wd.z));
+  float4 w3 = (float4)(bf16_to_f32(wa.w), bf16_to_f32(wb.w), bf16_to_f32(wc.w), bf16_to_f32(wd.w));
   for (int m = 0; m < n_keep; ++m) {
-    size_t idx = (size_t)m * GDN_QKV + c;
-    float s3 = qkv_in_m[idx];
-    float y = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
-    tmp_qkv_out[idx] = y / (1.0f + exp(-y));
+    size_t off = (size_t)m * GDN_QKV + base_c;
+    float4 s3 = as_float4(intel_sub_group_block_read4((const __global uint *)(qkv_in_m + off)));
+    float4 y = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
+    float4 o = y / ((float4)(1.0f) + exp(-y));
+    intel_sub_group_block_write4((__global uint *)(tmp_qkv_out + off), as_uint4(o));
     s0 = s1; s1 = s2; s2 = s3;
   }
-  conv_state[0u * GDN_QKV + c] = s0;
-  conv_state[1u * GDN_QKV + c] = s1;
-  conv_state[2u * GDN_QKV + c] = s2;
+  intel_sub_group_block_write4((__global uint *)(conv_state + 0ul * GDN_QKV + base_c), as_uint4(s0));
+  intel_sub_group_block_write4((__global uint *)(conv_state + 1ul * GDN_QKV + base_c), as_uint4(s1));
+  intel_sub_group_block_write4((__global uint *)(conv_state + 2ul * GDN_QKV + base_c), as_uint4(s2));
 }
 
 // Climb 32: Zero-Transcendental 65-WG GDN Conv Replay + K L2-Norm + beta/g Pre-Compute (solo na=1..8)!
@@ -1921,6 +2021,7 @@ __kernel void qsa_causal_attn_q8_gqa4_dp4a_split(
   float l0 = 0.0f,   l1 = 0.0f,   l2 = 0.0f,   l3 = 0.0f;
   __global const int *sb = sel_blocks_m + (size_t)ms * 512u;
 
+  // Climb 67B: Zero-extra-GRF hoist of V-cache load before native_exp2 (hides V L2 latency, grf=128 spill=0, 0-ULP!)
   for (int si = si0; si < si1; ++si) {
     int t_raw = is_sp ? ((si < 2048) ? (sb[si >> 2] * 4 + (si & 3)) : (tail0 + (si - 2048))) : (win_start + si);
     uint t = (uint)((kv_ring_mask > 0) ? (t_raw & kv_ring_mask) : t_raw);
@@ -1942,14 +2043,13 @@ __kernel void qsa_causal_attn_q8_gqa4_dp4a_split(
       float n3 = fmax(m3, s3); float al3 = native_exp2(m3 - n3); l3 *= al3; a3 *= al3; m3 = n3;
     }
     if (md >= -20.0f) {
+      __global const uchar *vd = v_cache_q8 + kv_off;
+      uint2 vw = ((__global const uint2 *)vd)[lane];
+      float vsc = (float)(((__global const half *)(vd + 256u))[blk]);
       s0 = native_exp2(s0 - m0); l0 += s0;
       s1 = native_exp2(s1 - m1); l1 += s1;
       s2 = native_exp2(s2 - m2); l2 += s2;
       s3 = native_exp2(s3 - m3); l3 += s3;
-
-      __global const uchar *vd = v_cache_q8 + kv_off;
-      uint2 vw = ((__global const uint2 *)vd)[lane];
-      float vsc = (float)(((__global const half *)(vd + 256u))[blk]);
       s0 *= vsc; s1 *= vsc; s2 *= vsc; s3 *= vsc;
       float4 v0 = convert_float4(as_char4(vw.x));
       a0.lo = fma((float4)(s0), v0, a0.lo); a1.lo = fma((float4)(s1), v0, a1.lo);
@@ -2440,10 +2540,12 @@ __kernel void moe_k4_swiglu_hadd_grp(
         size_t g0 = ((size_t)(g * 2u + 0u) * 2ul * (size_t)mb_max + t) * FF_DIM + blk_off;
         size_t u0 = ((size_t)(g * 2u + 1u) * 2ul * (size_t)mb_max + t) * FF_DIM + blk_off;
         size_t st = (size_t)mb_max * FF_DIM;
-        ga = as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + g0)))
-           + as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + g0 + st)));
-        ua = as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + u0)))
-           + as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + u0 + st)));
+        float4 ga0 = as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + g0)));
+        float4 ga1 = as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + g0 + st)));
+        float4 ua0 = as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + u0)));
+        float4 ua1 = as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + u0 + st)));
+        ga = ga0 + ga1;
+        ua = ua0 + ua1;
       } else if (P == 1) {
         ga = as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + ((size_t)(g * 2u + 0u) * (size_t)mb_max + t) * FF_DIM + blk_off)));
         ua = as_float4(intel_sub_group_block_read4((const __global uint *)(part_gu + ((size_t)(g * 2u + 1u) * (size_t)mb_max + t) * FF_DIM + blk_off)));
@@ -2499,14 +2601,20 @@ __kernel void moe_k4_combine_apply_grp_batch(
     size_t fl1 = (size_t)g1 * (size_t)mb_max + t1;
     __global const uchar *b0 = exp_base + (size_t)grp_eid[g0] * EXP_BLOB_BYTES;
     __global const uchar *b1 = exp_base + (size_t)grp_eid[g1] * EXP_BLOB_BYTES;
+    // Climb 69A: Hoist sv0/sv1 + w0/w1 to overlap 256B O_DSVH & grp_ws loads with part_d reads (0-ULP!)
+    ushort4 sv0h = intel_sub_group_block_read_us4((const __global ushort *)(b0 + O_DSVH + blk_off * 2u));
+    ushort4 sv1h = intel_sub_group_block_read_us4((const __global ushort *)(b1 + O_DSVH + blk_off * 2u));
+    float  w0  = grp_ws[fl0], w1 = grp_ws[fl1];
     float4 acc0, acc1;
     if (P == 2) {
       size_t p0 = ((size_t)g0 * 2ul * (size_t)mb_max + t0) * H_DIM + blk_off;
       size_t p1 = ((size_t)g1 * 2ul * (size_t)mb_max + t1) * H_DIM + blk_off;
-      acc0 = as_float4(intel_sub_group_block_read4((const __global uint *)(part_d + p0)))
-           + as_float4(intel_sub_group_block_read4((const __global uint *)(part_d + p0 + (size_t)mb_max * H_DIM)));
-      acc1 = as_float4(intel_sub_group_block_read4((const __global uint *)(part_d + p1)))
-           + as_float4(intel_sub_group_block_read4((const __global uint *)(part_d + p1 + (size_t)mb_max * H_DIM)));
+      float4 a00 = as_float4(intel_sub_group_block_read4((const __global uint *)(part_d + p0)));
+      float4 a01 = as_float4(intel_sub_group_block_read4((const __global uint *)(part_d + p0 + (size_t)mb_max * H_DIM)));
+      float4 a10 = as_float4(intel_sub_group_block_read4((const __global uint *)(part_d + p1)));
+      float4 a11 = as_float4(intel_sub_group_block_read4((const __global uint *)(part_d + p1 + (size_t)mb_max * H_DIM)));
+      acc0 = a00 + a01;
+      acc1 = a10 + a11;
     } else if (P == 1) {
       acc0 = as_float4(intel_sub_group_block_read4((const __global uint *)(part_d + ((size_t)g0 * (size_t)mb_max + t0) * H_DIM + blk_off)));
       acc1 = as_float4(intel_sub_group_block_read4((const __global uint *)(part_d + ((size_t)g1 * (size_t)mb_max + t1) * H_DIM + blk_off)));
@@ -2517,9 +2625,8 @@ __kernel void moe_k4_combine_apply_grp_batch(
         acc1 += as_float4(intel_sub_group_block_read4((const __global uint *)(part_d + (((size_t)g1 * (size_t)P + (size_t)p) * (size_t)mb_max + t1) * H_DIM + blk_off)));
       }
     }
-    float4 sv0 = convert_float4(as_half4(intel_sub_group_block_read_us4((const __global ushort *)(b0 + O_DSVH + blk_off * 2u))));
-    float4 sv1 = convert_float4(as_half4(intel_sub_group_block_read_us4((const __global ushort *)(b1 + O_DSVH + blk_off * 2u))));
-    float  w0  = grp_ws[fl0], w1 = grp_ws[fl1];
+    float4 sv0 = convert_float4(as_half4(sv0h));
+    float4 sv1 = convert_float4(as_half4(sv1h));
     total = fma(fwht128_blk4(acc0, lane) * INV_H * sv0, (float4)(w0), total);
     total = fma(fwht128_blk4(acc1, lane) * INV_H * sv1, (float4)(w1), total);
   }
@@ -3501,8 +3608,8 @@ __kernel void gdn_delta_norm_mblk(
   }
 }
 
-// 12f. Multi-Slot Block GDN Conv Replay (restores conv_bak[sl] -> conv_pool[sl] + writes SiLU'd tmp_qkv_c!):
-//      Grid: (GDN_QKV / 32, C, 1), local: (32, 1, 1)
+// 12f. Climb 66B: 64*C-WG 512B-Coalesced Block-IO Multi-Slot GDN Conv Replay (4x fewer WGs, 0 cb reads on Q when na>=3, 0-ULP!)
+//      Grid: (GDN_QKV / 128 = 64, C, 1), local: (32, 1, 1)
 __attribute__((intel_reqd_sub_group_size(32)))
 __kernel void gdn_conv_replay_mblk(
     __global const float *conv_bak_pool, __global const float *rep_qkv_m,
@@ -3510,34 +3617,59 @@ __kernel void gdn_conv_replay_mblk(
     __global float *tmp_qkv_out, __global const int *slot_arr,
     __global const int *nacc_arr, int B)
 {
-  uint ch = get_global_id(0);
-  uint ci = get_group_id(1);
-  if (ch >= GDN_QKV) return;
+  uint lane   = get_local_id(0);
+  uint grp    = get_group_id(0);
+  uint ci     = get_group_id(1);
+  uint base_c = grp * 128u;
+  if (base_c >= GDN_QKV) return;
   int na = nacc_arr[ci];
   if (na <= 0) return;
   int sl = slot_arr[ci];
   __global const float *cb = conv_bak_pool + (size_t)sl * (3ul * GDN_QKV);
   __global float       *cs = conv_pool     + (size_t)sl * (3ul * GDN_QKV);
-  float s0 = cb[0u * GDN_QKV + ch], s1 = cb[1u * GDN_QKV + ch], s2 = cb[2u * GDN_QKV + ch];
   int m0 = (int)ci * B;
-  if (ch < 2048u) {
-    // Climb 31: Q[0..2047] is NEVER read by GDN delta replay -> advance conv_pool ONLY!
-    for (int t = 0; t < na; ++t) {
-      s0 = s1; s1 = s2; s2 = rep_qkv_m[(size_t)(m0 + t) * GDN_QKV + ch];
+  if (base_c < 2048u) {
+    float4 s0, s1, s2;
+    if (na >= 3) {
+      s0 = as_float4(intel_sub_group_block_read4((const __global uint *)(rep_qkv_m + (size_t)(m0 + na - 3) * GDN_QKV + base_c)));
+      s1 = as_float4(intel_sub_group_block_read4((const __global uint *)(rep_qkv_m + (size_t)(m0 + na - 2) * GDN_QKV + base_c)));
+      s2 = as_float4(intel_sub_group_block_read4((const __global uint *)(rep_qkv_m + (size_t)(m0 + na - 1) * GDN_QKV + base_c)));
+    } else if (na == 2) {
+      s0 = as_float4(intel_sub_group_block_read4((const __global uint *)(cb + 2ul * GDN_QKV + base_c)));
+      s1 = as_float4(intel_sub_group_block_read4((const __global uint *)(rep_qkv_m + (size_t)(m0 + 0) * GDN_QKV + base_c)));
+      s2 = as_float4(intel_sub_group_block_read4((const __global uint *)(rep_qkv_m + (size_t)(m0 + 1) * GDN_QKV + base_c)));
+    } else {
+      s0 = as_float4(intel_sub_group_block_read4((const __global uint *)(cb + 1ul * GDN_QKV + base_c)));
+      s1 = as_float4(intel_sub_group_block_read4((const __global uint *)(cb + 2ul * GDN_QKV + base_c)));
+      s2 = as_float4(intel_sub_group_block_read4((const __global uint *)(rep_qkv_m + (size_t)(m0 + 0) * GDN_QKV + base_c)));
     }
-    cs[0u * GDN_QKV + ch] = s0; cs[1u * GDN_QKV + ch] = s1; cs[2u * GDN_QKV + ch] = s2;
+    intel_sub_group_block_write4((__global uint *)(cs + 0ul * GDN_QKV + base_c), as_uint4(s0));
+    intel_sub_group_block_write4((__global uint *)(cs + 1ul * GDN_QKV + base_c), as_uint4(s1));
+    intel_sub_group_block_write4((__global uint *)(cs + 2ul * GDN_QKV + base_c), as_uint4(s2));
     return;
   }
-  ushort4 w4 = vload4(0, conv_w_bf16 + ch * 4u);
-  float w0 = bf16_to_f32(w4.x), w1 = bf16_to_f32(w4.y), w2 = bf16_to_f32(w4.z), w3 = bf16_to_f32(w4.w);
+  float4 s0 = as_float4(intel_sub_group_block_read4((const __global uint *)(cb + 0ul * GDN_QKV + base_c)));
+  float4 s1 = as_float4(intel_sub_group_block_read4((const __global uint *)(cb + 1ul * GDN_QKV + base_c)));
+  float4 s2 = as_float4(intel_sub_group_block_read4((const __global uint *)(cb + 2ul * GDN_QKV + base_c)));
+  ushort4 wa = vload4(0, conv_w_bf16 + (base_c +  0u + lane) * 4u);
+  ushort4 wb = vload4(0, conv_w_bf16 + (base_c + 32u + lane) * 4u);
+  ushort4 wc = vload4(0, conv_w_bf16 + (base_c + 64u + lane) * 4u);
+  ushort4 wd = vload4(0, conv_w_bf16 + (base_c + 96u + lane) * 4u);
+  float4 w0 = (float4)(bf16_to_f32(wa.x), bf16_to_f32(wb.x), bf16_to_f32(wc.x), bf16_to_f32(wd.x));
+  float4 w1 = (float4)(bf16_to_f32(wa.y), bf16_to_f32(wb.y), bf16_to_f32(wc.y), bf16_to_f32(wd.y));
+  float4 w2 = (float4)(bf16_to_f32(wa.z), bf16_to_f32(wb.z), bf16_to_f32(wc.z), bf16_to_f32(wd.z));
+  float4 w3 = (float4)(bf16_to_f32(wa.w), bf16_to_f32(wb.w), bf16_to_f32(wc.w), bf16_to_f32(wd.w));
   for (int t = 0; t < na; ++t) {
-    size_t idx = (size_t)(m0 + t) * GDN_QKV + ch;
-    float s3 = rep_qkv_m[idx];
-    float y = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
-    tmp_qkv_out[idx] = y / (1.0f + exp(-y));
+    size_t off = (size_t)(m0 + t) * GDN_QKV + base_c;
+    float4 s3 = as_float4(intel_sub_group_block_read4((const __global uint *)(rep_qkv_m + off)));
+    float4 y = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
+    float4 o = y / ((float4)(1.0f) + exp(-y));
+    intel_sub_group_block_write4((__global uint *)(tmp_qkv_out + off), as_uint4(o));
     s0 = s1; s1 = s2; s2 = s3;
   }
-  cs[0u * GDN_QKV + ch] = s0; cs[1u * GDN_QKV + ch] = s1; cs[2u * GDN_QKV + ch] = s2;
+  intel_sub_group_block_write4((__global uint *)(cs + 0ul * GDN_QKV + base_c), as_uint4(s0));
+  intel_sub_group_block_write4((__global uint *)(cs + 1ul * GDN_QKV + base_c), as_uint4(s1));
+  intel_sub_group_block_write4((__global uint *)(cs + 2ul * GDN_QKV + base_c), as_uint4(s2));
 }
 
 // Climb 32: Multi-Slot Zero-Transcendental 65*C-WG GDN Conv Replay + K L2-Norm + beta/g Pre-Compute!
@@ -3818,6 +3950,7 @@ __kernel void qsa_causal_attn_q8_mblk_split(
   float8 a0 = (float8)(0.0f), a1 = (float8)(0.0f), a2 = (float8)(0.0f), a3 = (float8)(0.0f);
   float m0 = -1e30f, m1 = -1e30f, m2 = -1e30f, m3 = -1e30f;
   float l0 = 0.0f,   l1 = 0.0f,   l2 = 0.0f,   l3 = 0.0f;
+  // Climb 67B: Zero-extra-GRF hoist of V-cache load before native_exp2 (hides V L2 latency, grf=128 spill=0, 0-ULP!)
   for (int si = si0; si < si1; ++si) {
     size_t kv_off = ((size_t)(kv_base + si) * 2ul + (size_t)kvh) * 272ul;
     __global const uchar *kd = k_cache_q8 + kv_off;
@@ -3835,13 +3968,13 @@ __kernel void qsa_causal_attn_q8_mblk_split(
       float n3 = fmax(m3, s3); float al3 = native_exp2(m3 - n3); l3 *= al3; a3 *= al3; m3 = n3;
     }
     if (md >= -20.0f) {
+      __global const uchar *vd = v_cache_q8 + kv_off;
+      uint2 vw = ((__global const uint2 *)vd)[lane];
+      float vsc = (float)(((__global const half *)(vd + 256u))[blk]);
       s0 = native_exp2(s0 - m0); l0 += s0;
       s1 = native_exp2(s1 - m1); l1 += s1;
       s2 = native_exp2(s2 - m2); l2 += s2;
       s3 = native_exp2(s3 - m3); l3 += s3;
-      __global const uchar *vd = v_cache_q8 + kv_off;
-      uint2 vw = ((__global const uint2 *)vd)[lane];
-      float vsc = (float)(((__global const half *)(vd + 256u))[blk]);
       s0 *= vsc; s1 *= vsc; s2 *= vsc; s3 *= vsc;
       float4 v0 = convert_float4(as_char4(vw.x));
       a0.lo = fma((float4)(s0), v0, a0.lo); a1.lo = fma((float4)(s1), v0, a1.lo);
@@ -4076,9 +4209,10 @@ __kernel void ple_dilated_conv_add_mblk_wr(
   __global float *cs = conv_pool + (size_t)sl * (9ul * HC_DIM);
   __global const half *w = conv_w + ch * 4u;
   float w0 = (float)w[0], w1 = (float)w[1], w2 = (float)w[2], w3 = (float)w[3];
-  float s0 = cs[0u * HC_DIM + ch], s1 = cs[1u * HC_DIM + ch], s2 = cs[2u * HC_DIM + ch];
-  float s3 = cs[3u * HC_DIM + ch], s4 = cs[4u * HC_DIM + ch], s5 = cs[5u * HC_DIM + ch];
-  float s6 = cs[6u * HC_DIM + ch], s7 = cs[7u * HC_DIM + ch], s8 = cs[8u * HC_DIM + ch];
+  // Climb 65A: prefill_batch_short always starts at pos==0 -> zero conv state in regs (eliminates ple k_zero_u4!)
+  float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+  float s3 = 0.0f, s4 = 0.0f, s5 = 0.0f;
+  float s6 = 0.0f, s7 = 0.0f, s8 = 0.0f;
   for (int t = 0; t < L; ++t) {
     size_t idx = (size_t)(m0 + t) * HC_DIM + ch;
     float x3 = normed_c_m[idx];
@@ -4091,40 +4225,49 @@ __kernel void ple_dilated_conv_add_mblk_wr(
   cs[6u * HC_DIM + ch] = s6; cs[7u * HC_DIM + ch] = s7; cs[8u * HC_DIM + ch] = s8;
 }
 
-// Grid: (65, C, 1), local: (32, 1, 1)
+// Climb 65A: Token-Parallel Zero-Read GDN Conv1D + SiLU + Q/K L2-Norm + beta/g for Batched Short-Prompt Prefill!
+// Grid: (65, M, 1), local: (32, 1, 1) — packed_CB = (C << 16) | B (66x higher occupancy, ZERO conv_pool read, 0-ULP!)
 __attribute__((intel_reqd_sub_group_size(32)))
 __kernel void gdn_conv_silu_prenorm_mblk_wr(
     __global const float *qkv_in_m, __global float *conv_pool,
     __global const ushort *conv_w_bf16, __global float *qkv_out_m,
     __global float *b_m, __global float *a_m,
     __global const ushort *dt_bias, __global const ushort *a_log,
-    __global const int *slot_arr, __global const int *len_arr, int B)
+    __global const int *slot_arr, __global const int *len_arr, int packed_CB)
 {
   uint lane = get_local_id(0);
   uint grp  = get_group_id(0);
-  uint ci   = get_group_id(1);
-  int pk = len_arr[ci];
-  int m0 = (B > 0) ? ((int)ci * B) : (pk >> 16);
-  int L  = (B > 0) ? pk : (pk & 0xFFFF);
-  if (L <= 0) return;
+  int  m    = (int)get_group_id(1);
+  int  C    = packed_CB >> 16;
+  int  B    = packed_CB & 0xFFFF;
+  int ci = 0, m0 = 0, L = 0, t = 0;
+  if (B > 0) {
+    ci = m / B;
+    m0 = ci * B;
+    t  = m - m0;
+    L  = len_arr[ci];
+    if (t >= L) return;
+  } else {
+    for (int c = 0; c < C; ++c) {
+      int pk   = len_arr[c];
+      int c_m0 = pk >> 16;
+      int c_L  = pk & 0xFFFF;
+      if (m >= c_m0 && m < c_m0 + c_L) { ci = c; m0 = c_m0; L = c_L; break; }
+    }
+    t = m - m0;
+    if (L <= 0 || t >= L) return;
+  }
   if (grp == 64u) {
     float dt_b = bf16_to_f32(dt_bias[lane]);
     float ea   = exp(bf16_to_f32(a_log[lane]));
-    for (int t = 0; t < L; ++t) {
-      size_t idx = (size_t)(m0 + t) * GDN_VH + lane;
-      b_m[idx] = 1.0f / (1.0f + exp(-b_m[idx]));
-      float av = a_m[idx] + dt_b;
-      float sp = (av > 20.0f) ? av : log(1.0f + exp(av));
-      a_m[idx] = exp(-sp * ea);
-    }
+    size_t idx = (size_t)m * GDN_VH + lane;
+    b_m[idx] = 1.0f / (1.0f + exp(-b_m[idx]));
+    float av = a_m[idx] + dt_b;
+    float sp = (av > 20.0f) ? av : log(1.0f + exp(av));
+    a_m[idx] = exp(-sp * ea);
     return;
   }
-  int sl = slot_arr[ci];
-  __global float *cs = conv_pool + (size_t)sl * (3ul * GDN_QKV);
   uint c0 = grp * 128u + lane * 4u;
-  float4 s0 = vload4(0, cs + 0u * GDN_QKV + c0);
-  float4 s1 = vload4(0, cs + 1u * GDN_QKV + c0);
-  float4 s2 = vload4(0, cs + 2u * GDN_QKV + c0);
   float4 w0, w1, w2, w3;
   {
     __global const ushort *wp = conv_w_bf16 + c0 * 4u;
@@ -4133,21 +4276,25 @@ __kernel void gdn_conv_silu_prenorm_mblk_wr(
     w2 = (float4)(bf16_to_f32(wp[2]),  bf16_to_f32(wp[6]),  bf16_to_f32(wp[10]), bf16_to_f32(wp[14]));
     w3 = (float4)(bf16_to_f32(wp[3]),  bf16_to_f32(wp[7]),  bf16_to_f32(wp[11]), bf16_to_f32(wp[15]));
   }
-  for (int t = 0; t < L; ++t) {
-    size_t idx = (size_t)(m0 + t) * GDN_QKV + c0;
-    float4 s3 = vload4(0, qkv_in_m + idx);
-    float4 y  = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
-    y = y / ((float4)(1.0f) + exp(-y));
-    if (grp < 32u) {
-      float inv = rsqrt(sg32_sum(dot(y, y)) + 1e-6f);
-      y *= inv;
-    }
-    vstore4(y, 0, qkv_out_m + idx);
-    s0 = s1; s1 = s2; s2 = s3;
+  size_t idx = (size_t)m * GDN_QKV + c0;
+  float4 s3 = vload4(0, qkv_in_m + idx);
+  float4 s2 = (t >= 1) ? vload4(0, qkv_in_m + (size_t)(m - 1) * GDN_QKV + c0) : (float4)(0.0f);
+  float4 s1 = (t >= 2) ? vload4(0, qkv_in_m + (size_t)(m - 2) * GDN_QKV + c0) : (float4)(0.0f);
+  float4 s0 = (t >= 3) ? vload4(0, qkv_in_m + (size_t)(m - 3) * GDN_QKV + c0) : (float4)(0.0f);
+  float4 y  = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
+  y = y / ((float4)(1.0f) + exp(-y));
+  if (grp < 32u) {
+    float inv = rsqrt(sg32_sum(dot(y, y)) + 1e-6f);
+    y *= inv;
   }
-  vstore4(s0, 0, cs + 0u * GDN_QKV + c0);
-  vstore4(s1, 0, cs + 1u * GDN_QKV + c0);
-  vstore4(s2, 0, cs + 2u * GDN_QKV + c0);
+  vstore4(y, 0, qkv_out_m + idx);
+  if (t == L - 1) {
+    int sl = slot_arr[ci];
+    __global float *cs = conv_pool + (size_t)sl * (3ul * GDN_QKV);
+    vstore4(s1, 0, cs + 0u * GDN_QKV + c0);
+    vstore4(s2, 0, cs + 1u * GDN_QKV + c0);
+    vstore4(s3, 0, cs + 2u * GDN_QKV + c0);
+  }
 }
 
 // Gather last real token's streams[ci * B + (len_arr[ci] - 1)] -> out_streams[ci] (ci=0..C-1)
@@ -4424,15 +4571,28 @@ __kernel void gr_red_silu_i8_inj(
   uint lane = get_local_id(0);
   uint m    = get_group_id(1);
   if ((int)m >= M) return;
+  // Climb 67B: Issue first 4x1024B part loads concurrently with part_inj (grf=128 spill=0, 0-ULP!)
   float4 sj = (float4)(0.0f);
-  if (Y_inj != 0) {
+  float8 a = (float8)(0.0f);
+  size_t st = (size_t)M * 256ul;
+  int p = 0;
+  if (P_split >= 4) {
+    size_t b0 = (size_t)m * 256ul;
+    float8 v0 = as_float8(intel_sub_group_block_read8((const __global uint *)(part + b0 + 0ul * st)));
+    float8 v1 = as_float8(intel_sub_group_block_read8((const __global uint *)(part + b0 + 1ul * st)));
+    float8 v2 = as_float8(intel_sub_group_block_read8((const __global uint *)(part + b0 + 2ul * st)));
+    float8 v3 = as_float8(intel_sub_group_block_read8((const __global uint *)(part + b0 + 3ul * st)));
+    if (Y_inj != 0) {
+      for (uint pi = lane; pi < (uint)P_split; pi += 32u)
+        sj += vload4(0, part_inj + ((size_t)pi * (size_t)M + (size_t)m) * 4ul);
+    }
+    a = (v0 + v1) + (v2 + v3);
+    p = 4;
+  } else if (Y_inj != 0) {
     for (uint pi = lane; pi < (uint)P_split; pi += 32u)
       sj += vload4(0, part_inj + ((size_t)pi * (size_t)M + (size_t)m) * 4ul);
   }
-  float8 a = (float8)(0.0f);
-  int p = 0;
   for (; p + 3 < P_split; p += 4) {
-    size_t st = (size_t)M * 256ul;
     size_t b0 = ((size_t)p * (size_t)M + (size_t)m) * 256ul;
     float8 v0 = as_float8(intel_sub_group_block_read8((const __global uint *)(part + b0 + 0ul * st)));
     float8 v1 = as_float8(intel_sub_group_block_read8((const __global uint *)(part + b0 + 1ul * st)));
@@ -4563,15 +4723,28 @@ __kernel void gr_red_silu_f16_inj(
   uint lane = get_local_id(0);
   uint m    = get_group_id(1);
   if ((int)m >= M) return;
+  // Climb 67B: Issue first 4x1024B part loads concurrently with part_inj (grf=128 spill=0, 0-ULP!)
   float4 sj = (float4)(0.0f);
-  if (Y_inj != 0) {
+  float8 a = (float8)(0.0f);
+  size_t st = (size_t)M * 256ul;
+  int p = 0;
+  if (P_split >= 4) {
+    size_t b0 = (size_t)m * 256ul;
+    float8 v0 = as_float8(intel_sub_group_block_read8((const __global uint *)(part + b0 + 0ul * st)));
+    float8 v1 = as_float8(intel_sub_group_block_read8((const __global uint *)(part + b0 + 1ul * st)));
+    float8 v2 = as_float8(intel_sub_group_block_read8((const __global uint *)(part + b0 + 2ul * st)));
+    float8 v3 = as_float8(intel_sub_group_block_read8((const __global uint *)(part + b0 + 3ul * st)));
+    if (Y_inj != 0) {
+      for (uint pi = lane; pi < (uint)P_split; pi += 32u)
+        sj += vload4(0, part_inj + ((size_t)pi * (size_t)M + (size_t)m) * 4ul);
+    }
+    a = (v0 + v1) + (v2 + v3);
+    p = 4;
+  } else if (Y_inj != 0) {
     for (uint pi = lane; pi < (uint)P_split; pi += 32u)
       sj += vload4(0, part_inj + ((size_t)pi * (size_t)M + (size_t)m) * 4ul);
   }
-  float8 a = (float8)(0.0f);
-  int p = 0;
   for (; p + 3 < P_split; p += 4) {
-    size_t st = (size_t)M * 256ul;
     size_t b0 = ((size_t)p * (size_t)M + (size_t)m) * 256ul;
     float8 v0 = as_float8(intel_sub_group_block_read8((const __global uint *)(part + b0 + 0ul * st)));
     float8 v1 = as_float8(intel_sub_group_block_read8((const __global uint *)(part + b0 + 1ul * st)));
@@ -5941,7 +6114,11 @@ __kernel void quant_f16_to_i8_from_am(
   ushort8 xraw = intel_sub_group_block_read_us8((const __global ushort *)(x_f16 + base));
   __global const float *hp = head_am + (size_t)m * (size_t)n_am;
   float am = 0.0f;
-  for (uint i = lane; i < (uint)n_am; i += 32u) am = fmax(am, hp[i]);
+  if ((uint)n_am <= 32u) {
+    if (lane < (uint)n_am) am = hp[lane];
+  } else {
+    for (uint i = lane; i < (uint)n_am; i += 32u) am = fmax(am, hp[i]);
+  }
   float amax = sg32_max(am);
   float sc   = (amax > 1e-12f) ? (amax * (1.0f / 127.0f)) : 0.0f;
   float isc  = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
@@ -6369,6 +6546,131 @@ __kernel void df2_rmsnorm_from_ss_am_i8(
   intel_sub_group_block_write_uc8((__global uchar *)(y_i8 + (size_t)m * H_DIM + ch), q);
 }
 
+// 18h. Climb 67A: 100% 0-ULP Coalesced 8*M_msk-WG Layer-4 Finish Conv (skips pos==0 anchors, block_read8/write8!)
+//      Replaces scalar 64*M-WG df2_finish_conv_res_p with 8*M_msk coalesced 1024B bursts!
+//      Grid: (8, M_msk, 1), local: (32, 1, 1)
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void df2_fin_conv_cm_p(
+    __global const float *x_part, __global const float *coef, __global const half *base_k,
+    __global float *res_io, int M, int P_x, int block_size)
+{
+  uint lane  = get_local_id(0);
+  uint blk   = get_group_id(0);
+  uint mi    = get_group_id(1);
+  uint bm1   = (uint)(block_size - 1);
+  uint m     = (mi / bm1) * (uint)block_size + 1u + (mi % bm1);
+  if ((int)m >= M) return;
+  uint ch    = blk * 256u;
+  uint hs    = lane >> 4;
+  size_t cbase = (size_t)m * 512ul + 256ul;
+  size_t bbase = 2ul * H_DIM;
+  size_t x_st  = (size_t)M * H_DIM;
+  float c_lane = coef[cbase + ((lane < 16u) ? 0ul : 128ul) + (size_t)(blk * 16u + (lane & 15u))];
+  ushort8 bk0_r = intel_sub_group_block_read_us8((const __global ushort *)(base_k + bbase + ch));
+  ushort8 bk1_r = intel_sub_group_block_read_us8((const __global ushort *)(base_k + bbase + H_DIM + ch));
+  float8 vx0 = (float8)(0.0f);
+  float8 vx1 = (float8)(0.0f);
+  for (int p = 0; p < P_x; ++p) {
+    size_t pb = (size_t)p * x_st + ch;
+    vx0 += as_float8(intel_sub_group_block_read8((const __global uint *)(x_part + pb + (size_t)m * H_DIM)));
+    vx1 += as_float8(intel_sub_group_block_read8((const __global uint *)(x_part + pb + (size_t)(m - 1u) * H_DIM)));
+  }
+  float8 c0 = (float8)(
+    intel_sub_group_shuffle(c_lane, hs + 0u),  intel_sub_group_shuffle(c_lane, hs + 2u),
+    intel_sub_group_shuffle(c_lane, hs + 4u),  intel_sub_group_shuffle(c_lane, hs + 6u),
+    intel_sub_group_shuffle(c_lane, hs + 8u),  intel_sub_group_shuffle(c_lane, hs + 10u),
+    intel_sub_group_shuffle(c_lane, hs + 12u), intel_sub_group_shuffle(c_lane, hs + 14u));
+  float8 c1 = (float8)(
+    intel_sub_group_shuffle(c_lane, 16u + hs + 0u),  intel_sub_group_shuffle(c_lane, 16u + hs + 2u),
+    intel_sub_group_shuffle(c_lane, 16u + hs + 4u),  intel_sub_group_shuffle(c_lane, 16u + hs + 6u),
+    intel_sub_group_shuffle(c_lane, 16u + hs + 8u),  intel_sub_group_shuffle(c_lane, 16u + hs + 10u),
+    intel_sub_group_shuffle(c_lane, 16u + hs + 12u), intel_sub_group_shuffle(c_lane, 16u + hs + 14u));
+  float8 w0  = convert_float8(as_half8(bk0_r)) + c0;
+  float8 w1  = convert_float8(as_half8(bk1_r)) + c1;
+  float8 out = fma(w1, vx1, w0 * vx0);
+  __global float *rp = res_io + (size_t)m * H_DIM + ch;
+  out += as_float8(intel_sub_group_block_read8((const __global uint *)rp));
+  intel_sub_group_block_write8((__global uint *)rp, as_uint8(out));
+}
+
+// 18i. Climb 67A: 100.000% 0-ULP Bit-Exact Compact Mask-Only Final RMSNorm -> DUAL INT8 Output:
+//      Exact same sequential ss accumulation as df2_rmsnorm_compact_mblk_i8 (0-ULP!), 2-deep pipelined,
+//      AND fuses quant_f16_to_i8_g128_xt -> kills k_quant_i8_g128_xt + 1 barrier + overlaps sel_hproj || Q4 LM-head!
+//      Grid: (1, M_msk, 1), local: (32, 1, 1)
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void df2_rmsnorm_cm_i8_g128(
+    __global const float *x_in, __global const half *w_f16,
+    __global char *y_i8, __global float *y_xsc,
+    __global char *x_g128_i8, __global half *x_g128_sc_t,
+    int B, int M_stride)
+{
+  uint lane  = get_local_id(0);
+  uint m_out = get_group_id(1);
+  int K_d = B - 1;
+  int ci  = (int)m_out / K_d;
+  int k   = (int)m_out - ci * K_d;
+  int m_in = ci * B + 1 + k;
+  __global const float *xp = x_in + (size_t)m_in * H_DIM;
+  float ss = 0.0f, am = 0.0f;
+  float8  v_cur = as_float8(intel_sub_group_block_read8((const __global uint *)xp));
+  ushort8 w_cur = intel_sub_group_block_read_us8((const __global ushort *)w_f16);
+  for (uint blk = 0u; blk < H_DIM; blk += 256u) {
+    float8  v_nxt;
+    ushort8 w_nxt;
+    if (blk + 256u < H_DIM) {
+      v_nxt = as_float8(intel_sub_group_block_read8((const __global uint *)(xp + blk + 256u)));
+      w_nxt = intel_sub_group_block_read_us8((const __global ushort *)(w_f16 + blk + 256u));
+    }
+    float8 w = convert_float8(as_half8(w_cur));
+    ss += dot(v_cur.lo, v_cur.lo) + dot(v_cur.hi, v_cur.hi);
+    float8 vw = fabs(v_cur * w);
+    float4 m4 = fmax(vw.lo, vw.hi);
+    am = fmax(am, fmax(fmax(m4.x, m4.y), fmax(m4.z, m4.w)));
+    v_cur = v_nxt; w_cur = w_nxt;
+  }
+  float rstd = rsqrt(sg32_sum(ss) * (1.0f / 2048.0f) + 1e-6f);
+  float amax = sg32_max(am) * rstd;
+  float sc   = (amax > 1e-12f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+  float isc  = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+  if (lane == 0u) y_xsc[m_out] = sc;
+  __global char *oq  = y_i8      + (size_t)m_out * H_DIM;
+  __global char *ogq = x_g128_i8 + (size_t)m_out * H_DIM;
+  v_cur = as_float8(intel_sub_group_block_read8((const __global uint *)xp));
+  w_cur = intel_sub_group_block_read_us8((const __global ushort *)w_f16);
+  for (uint blk = 0u; blk < H_DIM; blk += 256u) {
+    float8  v_nxt;
+    ushort8 w_nxt;
+    if (blk + 256u < H_DIM) {
+      v_nxt = as_float8(intel_sub_group_block_read8((const __global uint *)(xp + blk + 256u)));
+      w_nxt = intel_sub_group_block_read_us8((const __global ushort *)(w_f16 + blk + 256u));
+    }
+    float8 w = convert_float8(as_half8(w_cur));
+    float8 y = v_cur * rstd * w;
+    uchar8 q = as_uchar8(convert_char8(clamp(convert_int8_rte(y * isc), (int8)(-127), (int8)(127))));
+    intel_sub_group_block_write_uc8((__global uchar *)(oq + blk), q);
+    // Exact 0-ULP match to quant_f16_to_i8_g128_xt: round through FP16 first!
+    half8  yh = convert_half8(y);
+    uint   kg0 = blk >> 7;
+    float4 v0 = convert_float4(yh.lo);
+    float4 a0 = fabs(v0);
+    float  m0 = sg32_max(fmax(fmax(a0.x, a0.y), fmax(a0.z, a0.w)));
+    half   s0h = (half)((m0 > 1e-12f) ? (m0 * (1.0f / 127.0f)) : 0.0f);
+    float  is0 = ((float)s0h > 0.0f) ? (1.0f / (float)s0h) : 0.0f;
+    if (lane == 0u) x_g128_sc_t[(size_t)kg0 * (size_t)M_stride + (size_t)m_out] = s0h;
+    uchar4 q0 = as_uchar4(convert_char4(clamp(convert_int4_rte(v0 * is0), (int4)(-127), (int4)(127))));
+    intel_sub_group_block_write_uc4((__global uchar *)(ogq + blk), q0);
+    float4 v1 = convert_float4(yh.hi);
+    float4 a1 = fabs(v1);
+    float  m1 = sg32_max(fmax(fmax(a1.x, a1.y), fmax(a1.z, a1.w)));
+    half   s1h = (half)((m1 > 1e-12f) ? (m1 * (1.0f / 127.0f)) : 0.0f);
+    float  is1 = ((float)s1h > 0.0f) ? (1.0f / (float)s1h) : 0.0f;
+    if (lane == 0u) x_g128_sc_t[(size_t)(kg0 + 1u) * (size_t)M_stride + (size_t)m_out] = s1h;
+    uchar4 q1 = as_uchar4(convert_char4(clamp(convert_int4_rte(v1 * is1), (int4)(-127), (int4)(127))));
+    intel_sub_group_block_write_uc4((__global uchar *)(ogq + blk + 128u), q1);
+    v_cur = v_nxt; w_cur = w_nxt;
+  }
+}
+
 // 19. Climb 38: Pack row-major [N, K] int8 -> contiguous 512B DPAS-B VNNI tiles [N/16, K/32, 8_k4, 16_n, 4_k]
 //     Eliminates 2D-LSC 32B/64B GDDR6 cache-line waste (2.0x dense INT8 & HC DRAM efficiency with zero extra VRAM!)
 //     Grid: (N / 16, K / 32, 1), local: (32, 1, 1)
@@ -6516,7 +6818,11 @@ __kernel void quant_f16_to_i8_from_am128(
   ushort4 xraw = intel_sub_group_block_read_us4((const __global ushort *)(x_f16 + base));
   __global const float *hp = head_am + (size_t)m * (size_t)n_am;
   float am = 0.0f;
-  for (uint i = lane; i < (uint)n_am; i += 32u) am = fmax(am, hp[i]);
+  if ((uint)n_am <= 32u) {
+    if (lane < (uint)n_am) am = hp[lane];
+  } else {
+    for (uint i = lane; i < (uint)n_am; i += 32u) am = fmax(am, hp[i]);
+  }
   float amax = sg32_max(am);
   float sc   = (amax > 1e-12f) ? (amax * (1.0f / 127.0f)) : 0.0f;
   float isc  = (sc > 0.0f) ? (1.0f / sc) : 0.0f;

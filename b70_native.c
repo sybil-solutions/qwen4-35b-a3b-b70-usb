@@ -1290,6 +1290,16 @@ void b70_batch_begin_record(B70Ctx *c) {
   c->last_isa_va = 0;
 }
 
+void b70_record_get_mark(B70Ctx *c, uint64_t *bb_off, uint64_t *ind_off) {
+  if (bb_off)  *bb_off  = c->rec_bb_off;
+  if (ind_off) *ind_off = c->rec_ind_off;
+}
+
+void b70_record_set_mark(B70Ctx *c, uint64_t bb_off, uint64_t ind_off) {
+  c->rec_bb_off  = bb_off;
+  c->rec_ind_off = ind_off;
+}
+
 int b70_batch_dispatch(B70Ctx *c, const B70Kernel *k,
                        uint32_t gx, uint32_t gy, uint32_t gz,
                        uint32_t lx, uint32_t ly, uint32_t lz,

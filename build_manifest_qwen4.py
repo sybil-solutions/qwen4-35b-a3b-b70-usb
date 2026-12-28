@@ -107,7 +107,7 @@ CL_KERNELS = [
     "decode_embed_k6_batch", "init_streams_and_ple_sram", "init_streams_from_vram_f16",
     "f16_gemm_f16in_act_batch", "f16_gemm_f16in_act_b4",
     "gr_rmsnorm_f16_batch", "gr_apply_and_rmsnorm_f16", "gr_rmsnorm_f16_q8_batch", "gr_apply_and_rmsnorm_f16_q8",
-    "gr_rmsnorm_f16_i8s_batch", "gr_apply_and_rmsnorm_f16_i8s", "quant_f16_to_i8_row", "gr_up_mix_coal_b4", "gr_apply_batch",
+    "gr_rmsnorm_f16_i8s_batch", "gr_apply_and_rmsnorm_f16_i8s", "gr_red_apply_and_rmsnorm_f16_i8s", "quant_f16_to_i8_row", "gr_up_mix_coal_b4", "gr_apply_batch",
     "ple_gate_norm_batch", "ple_dilated_conv_add_batch", "ple_conv_replay_only", "ple_dilated_conv_add_multi",
     "gdn_conv_silu_batch", "gdn_conv_silu_pf", "gdn_conv_state_save", "gdn_pre_norm_ab_pf",
     "gdn_delta_norm_batch_fast", "gdn_rmsnorm_gate_batch",
@@ -154,6 +154,7 @@ CL_KERNELS = [
     "df2_qk_norm_rope_kv_p", "gdn_conv_advance_batch", "gdn_conv_advance_mblk",
     "quant_f16_am_blk", "df2_swiglu_f16_am_p", "df2_swac_f16_am", "df2_conv_prep_f16_am_p",
     "df2_conv_res_ss_am_p", "df2_rmsnorm_ss_am_p", "df2_rmsnorm_from_ss_am_i8",
+    "df2_fin_conv_cm_p", "df2_rmsnorm_cm_i8_g128",
     "pack_i8_vnni512",
     "gr_up_split4_red_f16_i8", "gr_up_split4_red_f16_am",
     "gr_up_split4_red_f16_am16", "quant_f16_to_i8_from_am128",
@@ -208,7 +209,7 @@ ESIMD_KERNELS = [
     "EsimdQ4G128Gemm8x32F16", "EsimdQ4G128Gemm16x32F16", "EsimdQ4G128Gemm32x32F16",
     "EsimdGrUpMixInt82D8x16Split4", "EsimdGrUpMixInt82D16x16Split4", "EsimdGrUpMixInt82D32x16Split4",
     "EsimdMoeHadGuDual", "EsimdMoeSwigluHadd", "EsimdMoeCombineApply", "EsimdDpasK5LmTopk8", "EsimdLmRedTopk32",
-    "EsimdRouterPackCnt", "EsimdRouterPackGroups",
+    "EsimdRouterPackCnt", "EsimdRouterPackGroups", "EsimdRouterPack1Pass64",
     "EsimdTopk1F16",
 ]
 

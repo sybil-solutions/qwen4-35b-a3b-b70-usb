@@ -151,6 +151,7 @@ KERNELS = [
     "EsimdLmRedTopk32",
     "EsimdRouterPackCnt",
     "EsimdRouterPackGroups",
+    "EsimdRouterPack1Pass64",
     "EsimdTopk1F16",
 ]
 
